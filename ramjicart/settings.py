@@ -105,6 +105,7 @@ INSTALLED_APPS = [
     "drf_spectacular",
     "axes",
     "orders.apps.OrdersConfig",
+    "ads.apps.AdsConfig",
 ]
 
 MIDDLEWARE = [
@@ -149,6 +150,8 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {
         "login": "5/minute",
         "register": "10/hour",
+        "ads_public": "60/minute",
+        "ads_events": "30/minute",
     },
 }
 
@@ -204,6 +207,33 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 STATICFILES_DIRS = [BASE_DIR / "static"]
 MEDIA_URL = "/media/"
 MEDIA_ROOT = Path(os.environ.get("MEDIA_ROOT", BASE_DIR / "media"))
+R2_ENV_NAMES = (
+    "R2_ENDPOINT_URL",
+    "R2_ACCESS_KEY_ID",
+    "R2_SECRET_ACCESS_KEY",
+    "R2_BUCKET_NAME",
+    "R2_PUBLIC_BASE_URL",
+)
+R2_ENABLED = all(os.environ.get(name, "").strip() for name in R2_ENV_NAMES)
+if R2_ENABLED:
+    INSTALLED_APPS += ["storages"]
+    STORAGES = {
+        "default": {"BACKEND": "orders.storage.PublicR2Storage"},
+        "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+    }
+    AWS_S3_ENDPOINT_URL = os.environ["R2_ENDPOINT_URL"].strip()
+    AWS_S3_REGION_NAME = "auto"
+    AWS_S3_SIGNATURE_VERSION = "s3v4"
+    AWS_ACCESS_KEY_ID = os.environ["R2_ACCESS_KEY_ID"].strip()
+    AWS_SECRET_ACCESS_KEY = os.environ["R2_SECRET_ACCESS_KEY"].strip()
+    AWS_STORAGE_BUCKET_NAME = os.environ["R2_BUCKET_NAME"].strip()
+    AWS_QUERYSTRING_AUTH = False
+    AWS_FILE_OVERWRITE = False
+else:
+    STORAGES = {
+        "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+        "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+    }
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 SECURE_SSL_REDIRECT = not DEBUG

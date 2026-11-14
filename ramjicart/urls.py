@@ -1,12 +1,14 @@
 import mimetypes
-import os
+import ntpath
+from pathlib import Path
+from urllib.parse import unquote
 
-from django.conf import settings
 from django.core.exceptions import SuspiciousFileOperation
+from django.core.files.storage import FileSystemStorage
+from django.core.files.storage import default_storage
 from django.contrib import admin
 from django.http import FileResponse, Http404, JsonResponse
 from django.urls import include, path
-from django.utils._os import safe_join
 from django.views.decorators.http import require_safe
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 
@@ -29,17 +31,44 @@ def api_not_found(request, _exception):
 
 @require_safe
 def uploaded_media(request, path):
-    if not path.startswith(("food-images/", "restaurant-logos/")):
-        raise Http404
     try:
-        file_path = safe_join(str(settings.MEDIA_ROOT), path)
-    except (ValueError, SuspiciousFileOperation):
+        normalized_path = path
+        for _ in range(16):
+            if (
+                not normalized_path
+                or "\x00" in normalized_path
+                or "\\" in normalized_path
+                or normalized_path.startswith("/")
+                or ntpath.splitdrive(normalized_path)[0]
+            ):
+                raise Http404
+            segments = normalized_path.split("/")
+            if any(segment in {"", ".", ".."} for segment in segments):
+                raise Http404
+            decoded_path = unquote(normalized_path, errors="strict")
+            if decoded_path == normalized_path:
+                break
+            normalized_path = decoded_path
+        else:
+            raise Http404
+    except (UnicodeDecodeError, ValueError):
         raise Http404
-    if not os.path.isfile(file_path):
+
+    normalized_path = "/".join(segments)
+    if not normalized_path.startswith(("food-images/", "restaurant-logos/")):
         raise Http404
-    content_type, _encoding = mimetypes.guess_type(file_path)
+    if isinstance(default_storage, FileSystemStorage):
+        try:
+            storage_root = Path(default_storage.location).resolve()
+            resolved_path = Path(default_storage.path(normalized_path)).resolve()
+            resolved_path.relative_to(storage_root)
+        except (OSError, ValueError, SuspiciousFileOperation):
+            raise Http404
+    if not default_storage.exists(normalized_path):
+        raise Http404
+    content_type, _encoding = mimetypes.guess_type(normalized_path)
     response = FileResponse(
-        open(file_path, "rb"),
+        default_storage.open(normalized_path, "rb"),
         content_type=content_type or "application/octet-stream",
     )
     response["Cache-Control"] = "public, max-age=86400"
@@ -52,6 +81,7 @@ urlpatterns = [
     path("api/schema/", SpectacularAPIView.as_view(), name="schema"),
     path("api/docs/", SpectacularSwaggerView.as_view(url_name="schema"), name="api-docs"),
     path("api/", include("orders.urls")),
+    path("api/", include("ads.urls")),
     path("api/<path:unmatched>", api_unknown),
     path("", health, name="health"),
 ]

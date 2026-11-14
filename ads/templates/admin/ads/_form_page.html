@@ -1,0 +1,9 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+<h1>{{ title }} — {{ ad.title }}</h1>
+<form method="post" enctype="multipart/form-data" novalidate>
+  {% csrf_token %}
+  {{ form.as_p }}
+  <div class="submit-row"><input type="submit" value="Save" class="default"><a class="button" href="{% url 'admin:ads_ad_changelist' %}">Cancel</a></div>
+</form>
+{% endblock %}

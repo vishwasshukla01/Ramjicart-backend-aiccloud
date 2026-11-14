@@ -4,13 +4,20 @@ import hmac
 import json
 import os
 import random
+import struct
 import tempfile
-from io import BytesIO
+import zlib
+from unittest.mock import Mock, patch
+from io import BytesIO, StringIO
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
+from django.core.files.base import ContentFile
+from django.core.files.storage import FileSystemStorage
+from django.core.management import call_command
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase, override_settings
+from django.http import Http404
+from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from PIL import Image
@@ -18,6 +25,7 @@ from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import AccountProfile, Category, Food, Order, OrderItem, PricingSettings, Restaurant
+from ramjicart.urls import uploaded_media
 
 
 class DeliveryCartAPITests(TestCase):
@@ -421,6 +429,200 @@ class RestaurantProductImageUploadTests(TestCase):
         deleted = self.client.delete(f"/api/restaurant/products/{food.id}")
         self.assertEqual(deleted.status_code, 200, deleted.json())
         self.assertFalse(os.path.exists(image_path))
+
+    @override_settings(
+        R2_ENABLED=False,
+        STORAGES={
+            "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+            "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+        },
+    )
+    def test_default_storage_falls_back_to_local_filesystem_without_r2(self):
+        from django.conf import settings
+        from django.core.files.storage import default_storage
+        self.assertFalse(settings.R2_ENABLED)
+        self.assertEqual(default_storage.__class__.__name__, "FileSystemStorage")
+
+    def test_media_endpoint_rejects_traversal_and_malformed_paths(self):
+        request = RequestFactory().get("/media/")
+        invalid_paths = [
+            "food-images/../secret.jpg",
+            "food-images/%2e%2e/secret.jpg",
+            "food-images/%252e%252e/secret.jpg",
+            "food-images\\..\\secret.jpg",
+            "food-images/bad\x00name.jpg",
+            "/food-images/image.jpg",
+            "food-images//image.jpg",
+            "food-images/",
+        ]
+        for path in invalid_paths:
+            with self.subTest(path=repr(path)), self.assertRaises(Http404):
+                uploaded_media(request, path)
+
+    def test_media_endpoint_serves_valid_storage_path(self):
+        from django.core.files.storage import default_storage
+        key = default_storage.save("food-images/valid.jpg", ContentFile(b"image bytes"))
+        response = uploaded_media(RequestFactory().get("/media/"), key)
+        self.assertEqual(response.status_code, 200)
+        response.close()
+
+    def _png_header(self, width, height):
+        dimensions = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        chunk = b"IHDR" + dimensions
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I", len(dimensions))
+            + chunk
+            + struct.pack(">I", zlib.crc32(chunk) & 0xFFFFFFFF)
+        )
+
+    def test_product_upload_rejects_decompression_bomb(self):
+        response = self.client.post(
+            "/api/restaurant/products",
+            self._product_data(
+                productImageFile=SimpleUploadedFile(
+                    "huge.png", self._png_header(20000, 20000), content_type="image/png"
+                )
+            ),
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_product_upload_rejects_corrupt_and_zero_byte_images(self):
+        corrupt = self.client.post(
+            "/api/restaurant/products",
+            self._product_data(
+                productImageFile=SimpleUploadedFile(
+                    "corrupt.png", b"\x89PNG\r\n\x1a\nnot a valid image", content_type="image/png"
+                )
+            ),
+            format="multipart",
+        )
+        empty = self.client.post(
+            "/api/restaurant/products",
+            self._product_data(
+                productImageFile=SimpleUploadedFile("empty.png", b"", content_type="image/png")
+            ),
+            format="multipart",
+        )
+        self.assertEqual(corrupt.status_code, 400)
+        self.assertEqual(empty.status_code, 400)
+
+    @override_settings(R2_ENABLED=True)
+    def test_media_migration_dry_run_does_not_copy_or_delete_files(self):
+        with tempfile.TemporaryDirectory() as media_dir:
+            source_dir = os.path.join(media_dir, "source")
+            target_dir = os.path.join(media_dir, "target")
+            os.makedirs(os.path.join(source_dir, "food-images"))
+            source_path = os.path.join(source_dir, "food-images", "old.jpg")
+            with open(source_path, "wb") as source:
+                source.write(b"legacy image")
+            target = FileSystemStorage(location=target_dir)
+            output = StringIO()
+            with override_settings(
+                MEDIA_ROOT=source_dir,
+                STORAGES=self._local_migration_storages(target_dir),
+            ):
+                call_command("migrate_media_to_r2", "--dry-run", stdout=output)
+            self.assertFalse(target.exists("food-images/old.jpg"))
+            with open(source_path, "rb") as source:
+                self.assertEqual(source.read(), b"legacy image")
+            self.assertIn("Copied: 0", output.getvalue())
+            self.assertIn("Would copy: 1", output.getvalue())
+
+    @override_settings(R2_ENABLED=True)
+    def test_media_migration_copies_to_target_and_keeps_local_file(self):
+        self._assert_media_migration_copy_and_skip(preexisting=False)
+
+    @override_settings(R2_ENABLED=True)
+    def test_media_migration_skips_file_already_copied(self):
+        self._assert_media_migration_copy_and_skip(preexisting=False, run_twice=True)
+
+    @override_settings(R2_ENABLED=True)
+    def test_media_migration_skips_existing_target_key(self):
+        self._assert_media_migration_copy_and_skip(preexisting=True)
+
+    def test_media_migration_disabled_r2_warns_without_copying(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_dir = os.path.join(temp_dir, "source")
+            target_dir = os.path.join(temp_dir, "target")
+            os.makedirs(source_dir)
+            source_path = os.path.join(source_dir, "old.jpg")
+            with open(source_path, "wb") as source:
+                source.write(b"legacy image")
+            target = FileSystemStorage(location=target_dir)
+            output = StringIO()
+            with override_settings(
+                R2_ENABLED=False,
+                MEDIA_ROOT=source_dir,
+                STORAGES=self._local_migration_storages(target_dir),
+            ):
+                call_command("migrate_media_to_r2", stdout=output)
+            self.assertIn("R2 enabled nahi hai ya target source ke barabar hai, kuch copy nahi hua", output.getvalue())
+            self.assertFalse(target.exists("old.jpg"))
+            with open(source_path, "rb") as source:
+                self.assertEqual(source.read(), b"legacy image")
+
+    def test_media_migration_same_source_and_target_warns_without_copying(self):
+        with tempfile.TemporaryDirectory() as source_dir:
+            source_path = os.path.join(source_dir, "old.jpg")
+            with open(source_path, "wb") as source:
+                source.write(b"legacy image")
+            target = FileSystemStorage(location=source_dir)
+            output = StringIO()
+            with override_settings(
+                R2_ENABLED=True,
+                MEDIA_ROOT=source_dir,
+                STORAGES=self._local_migration_storages(source_dir),
+            ):
+                call_command("migrate_media_to_r2", stdout=output)
+            self.assertIn("R2 enabled nahi hai ya target source ke barabar hai, kuch copy nahi hua", output.getvalue())
+            with open(source_path, "rb") as source:
+                self.assertEqual(source.read(), b"legacy image")
+            self.assertTrue(target.exists("old.jpg"))
+
+    def _assert_media_migration_copy_and_skip(self, preexisting, run_twice=False):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_dir = os.path.join(temp_dir, "source")
+            target_dir = os.path.join(temp_dir, "target")
+            os.makedirs(os.path.join(source_dir, "food-images"))
+            source_path = os.path.join(source_dir, "food-images", "old.jpg")
+            with open(source_path, "wb") as source:
+                source.write(b"legacy image")
+            target = FileSystemStorage(location=target_dir)
+            if preexisting:
+                target.save("food-images/old.jpg", ContentFile(b"already there"))
+            output = StringIO()
+            with override_settings(
+                MEDIA_ROOT=source_dir,
+                STORAGES=self._local_migration_storages(target_dir),
+            ):
+                call_command("migrate_media_to_r2", stdout=output)
+                if run_twice:
+                    second_output = StringIO()
+                    call_command("migrate_media_to_r2", stdout=second_output)
+            self.assertTrue(target.exists("food-images/old.jpg"))
+            with target.open("food-images/old.jpg", "rb") as copied:
+                self.assertEqual(copied.read(), b"already there" if preexisting else b"legacy image")
+            with open(source_path, "rb") as source:
+                self.assertEqual(source.read(), b"legacy image")
+            if preexisting:
+                self.assertIn("skipped: 1", output.getvalue())
+            else:
+                self.assertIn("Copied: 1", output.getvalue())
+            if run_twice:
+                self.assertIn("skipped: 1", second_output.getvalue())
+
+    def _local_migration_storages(self, location):
+        return {
+            "default": {
+                "BACKEND": "django.core.files.storage.FileSystemStorage",
+                "OPTIONS": {"location": location},
+            },
+            "staticfiles": {
+                "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+            },
+        }
 
     def test_existing_url_only_food_still_returns_legacy_url(self):
         food = Food.objects.create(

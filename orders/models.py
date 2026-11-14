@@ -143,6 +143,17 @@ class Restaurant(models.Model):
                     }
         super().save(*args, **kwargs)
 
+    def delete(self, *args, **kwargs):
+        logo_field = self.logo
+        logo_name = logo_field.name if logo_field else ""
+        result = super().delete(*args, **kwargs)
+        if logo_name:
+            try:
+                logo_field.storage.delete(logo_name)
+            except Exception:
+                logger.exception("Could not delete restaurant logo %s", logo_name)
+        return result
+
     def clean(self):
         errors = {}
         if self.commission_percentage > self.max_commission_percentage:

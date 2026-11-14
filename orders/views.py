@@ -17,7 +17,6 @@ from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
-from django.core.files.base import ContentFile
 from django.core.validators import validate_email
 from django.core.validators import URLValidator
 from django.db import transaction
@@ -32,9 +31,9 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 from django.views.decorators.csrf import csrf_exempt, csrf_protect
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
-from PIL import Image, ImageOps, UnidentifiedImageError
 import qrcode
 
+from .image_utils import compress_upload
 from .models import Category, DailyOrderSequence, Food, Order, OrderItem, PricingSettings, Restaurant
 from .models import AccountProfile
 from .pricing import money, quote_order
@@ -2067,8 +2066,17 @@ def restaurant_profile_logo(request):
     valid_signature = signatures.get(extension, False)
     if not valid_signature:
         return _error("Logo must be a valid PNG, JPEG, GIF, or WebP image.")
-    restaurant.logo = uploaded
+    normalized = compress_upload(uploaded, max_dimension=512)
+    if normalized is None:
+        return _error("Logo image could not be processed.")
+    old_logo_name = restaurant.logo.name if restaurant.logo else ""
+    restaurant.logo.save(normalized.name, normalized, save=False)
     restaurant.save(update_fields=["logo"])
+    if old_logo_name and old_logo_name != restaurant.logo.name:
+        try:
+            restaurant.logo.storage.delete(old_logo_name)
+        except Exception:
+            logger.exception("Could not delete replaced restaurant logo %s", old_logo_name)
     return JsonResponse({"logo": _restaurant_logo_url(restaurant)})
 
 
@@ -2371,27 +2379,6 @@ def _product_image_upload_error(uploaded):
     return None
 
 
-def _normalize_product_image(uploaded):
-    try:
-        uploaded.seek(0)
-        with Image.open(uploaded) as source:
-            image = ImageOps.exif_transpose(source)
-            image.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
-            if image.mode in {"RGBA", "LA"} or "transparency" in image.info:
-                rgba = image.convert("RGBA")
-                background = Image.new("RGB", rgba.size, "white")
-                background.paste(rgba, mask=rgba.getchannel("A"))
-                image = background
-            else:
-                image = image.convert("RGB")
-            output = BytesIO()
-            image.save(output, format="JPEG", quality=80, optimize=True)
-        output.seek(0)
-        return ContentFile(output.getvalue())
-    except (UnidentifiedImageError, OSError, ValueError):
-        return None
-
-
 @csrf_protect
 @require_http_methods(["GET", "POST"])
 def restaurant_products(request):
@@ -2415,7 +2402,7 @@ def restaurant_products(request):
         upload_error = _product_image_upload_error(uploaded_image)
         if upload_error:
             return _error(upload_error)
-        normalized_image = _normalize_product_image(uploaded_image)
+        normalized_image = compress_upload(uploaded_image)
         if normalized_image is None:
             return _error("Product image could not be processed.")
         uploaded_image = normalized_image
@@ -2464,7 +2451,7 @@ def restaurant_products(request):
             addons=addons,
         )
         if uploaded_image:
-            food.image_file.save(f"{uuid.uuid4().hex}.jpg", uploaded_image, save=False)
+            food.image_file.save(uploaded_image.name, uploaded_image, save=False)
         try:
             food.full_clean()
         except ValidationError as validation_error:
@@ -2508,7 +2495,7 @@ def restaurant_product_detail(request, food_id):
         upload_error = _product_image_upload_error(uploaded_image)
         if upload_error:
             return _error(upload_error)
-        normalized_image = _normalize_product_image(uploaded_image)
+        normalized_image = compress_upload(uploaded_image)
         if normalized_image is None:
             return _error("Product image could not be processed.")
         uploaded_image = normalized_image
@@ -2547,9 +2534,10 @@ def restaurant_product_detail(request, food_id):
     old_image_name = food.image_file.name if uploaded_image and food.image_file else ""
     if "image" in data and not uploaded_image:
         food.image = image
+        old_image_name = food.image_file.name if food.image_file else ""
         food.image_file = None
     elif uploaded_image:
-        food.image_file.save(f"{uuid.uuid4().hex}.jpg", uploaded_image, save=False)
+        food.image_file.save(uploaded_image.name, uploaded_image, save=False)
         if "image" in data and image:
             food.image = image
     food.price = price
