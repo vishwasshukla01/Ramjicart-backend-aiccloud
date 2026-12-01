@@ -34,7 +34,7 @@ from django.views.decorators.http import require_GET, require_http_methods, requ
 import qrcode
 
 from .image_utils import compress_upload
-from .models import Category, DailyOrderSequence, Food, Order, OrderItem, PricingSettings, Restaurant
+from .models import Category, DailyOrderSequence, Food, FoodImage, Order, OrderItem, PricingSettings, Restaurant
 from .models import AccountProfile
 from .pricing import money, quote_order
 
@@ -266,6 +266,120 @@ def _firebase_identity(data, require_verified):
     return {"uid": claims["uid"], "email": email}, None
 
 
+def _food_image_url(food, request=None):
+    image_url = food.image_file.url if food.image_file else food.image
+    if image_url and request is not None and food.image_file:
+        return request.build_absolute_uri(image_url)
+    return image_url or ""
+
+
+def _food_images_payload(food, request=None):
+    images = list(food.images.all())
+    if images:
+        payload = [
+            {
+                "id": image.id,
+                "url": request.build_absolute_uri(image.image_file.url)
+                if request is not None
+                else image.image_file.url,
+            }
+            for image in images
+        ]
+        if food.image and all(image["url"] != food.image for image in payload):
+            payload.append({"id": "legacy", "url": food.image})
+        return payload
+    image_url = _food_image_url(food, request)
+    return [{"id": "legacy", "url": image_url}] if image_url else []
+
+
+def _discovery_context(request):
+    latitude, longitude = _coordinates_from_data(request.GET)
+    city = request.GET.get("city", "").strip()
+    pincode = request.GET.get("pincode", "").strip()
+    if pincode and (not pincode.isdigit() or len(pincode) != 6):
+        raise ValueError("Enter a valid 6-digit pincode.")
+    if len(city) > 100:
+        raise ValueError("City must be 100 characters or fewer.")
+    if latitude is not None:
+        return {"latitude": latitude, "longitude": longitude, "city": "", "pincode": ""}
+    if city or pincode:
+        return {"latitude": None, "longitude": None, "city": city, "pincode": pincode}
+    return None
+
+
+def _location_contract_requested(request):
+    if request.GET.get("v") == "2":
+        return True
+    return any(
+        request.GET.get(key, "").strip()
+        for key in ("latitude", "longitude", "city", "pincode")
+    )
+
+
+def _nearby_restaurants(request, location):
+    restaurants = Restaurant.objects.filter(
+        approved=True,
+        id__in=_accepting_restaurant_ids(),
+        foods__available=True,
+    ).filter(
+        Q(foods__stock_quantity__isnull=True) | Q(foods__stock_quantity__gt=0)
+    ).distinct().prefetch_related("foods__category")
+    distances = {}
+    if location["latitude"] is not None:
+        latitude = location["latitude"]
+        longitude = location["longitude"]
+        radius = settings.CUSTOMER_DISCOVERY_RADIUS_KM
+        latitude_delta = radius / 111.0
+        latitude_min = max(-90, float(latitude) - latitude_delta)
+        latitude_max = min(90, float(latitude) + latitude_delta)
+        longitude_delta = None
+        cosine = math.cos(math.radians(float(latitude)))
+        if abs(cosine) > 0.000001:
+            longitude_delta = min(180, radius / (111.0 * abs(cosine)))
+        restaurants = restaurants.filter(
+            latitude__isnull=False,
+            longitude__isnull=False,
+            latitude__range=(latitude_min, latitude_max),
+        )
+        if longitude_delta is not None and longitude_delta < 180:
+            longitude_min = float(longitude) - longitude_delta
+            longitude_max = float(longitude) + longitude_delta
+            if longitude_min < -180:
+                restaurants = restaurants.filter(
+                    Q(longitude__gte=longitude_min + 360)
+                    | Q(longitude__lte=longitude_max)
+                )
+            elif longitude_max > 180:
+                restaurants = restaurants.filter(
+                    Q(longitude__gte=longitude_min)
+                    | Q(longitude__lte=longitude_max - 360)
+                )
+            else:
+                restaurants = restaurants.filter(
+                    longitude__range=(longitude_min, longitude_max)
+                )
+        nearby = []
+        for restaurant in restaurants:
+            distance = _distance_km(
+                latitude, longitude, restaurant.latitude, restaurant.longitude
+            )
+            if distance <= radius:
+                distances[restaurant.id] = distance
+                nearby.append(restaurant)
+        nearby.sort(key=lambda restaurant: (distances[restaurant.id], restaurant.name.casefold()))
+        return nearby, distances
+
+    location_filter = Q()
+    if location["city"]:
+        location_filter |= Q(city__iexact=location["city"])
+    if location["pincode"]:
+        location_filter |= Q(pincode=location["pincode"])
+    restaurants = restaurants.filter(location_filter)
+    restaurant_list = list(restaurants)
+    restaurant_list.sort(key=lambda restaurant: restaurant.name.casefold())
+    return restaurant_list, distances
+
+
 def _firebase_registration_identity(data):
     identity, error = _firebase_identity(data, require_verified=False)
     if error:
@@ -402,12 +516,16 @@ def auth_register(request):
         else:
             user.set_password(password)
         user.save()
-        AccountProfile.objects.create(
+        profile = AccountProfile.objects.create(
             user=user,
             role=AccountProfile.Role.CUSTOMER,
             phone=phone,
             firebase_uid=firebase_identity["uid"] if firebase_identity else None,
         )
+    if firebase_identity and data.get("loginImmediately") is True:
+        response = _token_response(user, profile, message="Registration successful.")
+        response.status_code = 201
+        return response
     return JsonResponse(
         {
             "message": "Registration successful. Please log in.",
@@ -894,11 +1012,11 @@ def categories(_request):
 
 
 @require_GET
-def category_detail(_request, slug):
+def category_detail(request, slug):
     category = get_object_or_404(Category, slug=slug, is_active=True)
     foods = Food.objects.filter(
         category=category, available=True, restaurant__approved=True,
-    ).select_related("restaurant", "category").order_by("restaurant__name", "name")
+    ).select_related("restaurant", "category").prefetch_related("images").order_by("restaurant__name", "name")
     restaurants = {}
     for food in foods:
         restaurant = food.restaurant
@@ -912,11 +1030,17 @@ def category_detail(_request, slug):
         })
         entry["items"].append({
             "id": food.id, "name": food.name, "description": food.description,
-            "photo": food.image, "price": float(food.price),
+            "photo": _food_image_url(food, request),
+            "image": _food_image_url(food, request),
+            "images": _food_images_payload(food, request),
+            "price": float(food.price),
             "variants": _grocery_options(food),
             "addons": food.addons or [],
             "quantityUnit": food.quantity_unit,
             "veg": not _is_non_veg_category(category.name),
+            "category": category.name,
+            "available": food.available,
+            "restaurantOpen": restaurant.accepts_orders_now(),
         })
     return JsonResponse({
         "category": {"id": category.id, "name": category.name, "slug": category.slug,
@@ -952,7 +1076,20 @@ def _accepting_restaurant_ids():
 
 
 @require_GET
-def popular_foods(_request):
+def popular_foods(request):
+    try:
+        location = _discovery_context(request)
+    except ValueError as error:
+        return _error(str(error))
+    if location is None and _location_contract_requested(request):
+        return JsonResponse({"foods": [], "location_required": True})
+
+    if location is None:
+        distances = {}
+        restaurant_ids = _accepting_restaurant_ids()
+    else:
+        restaurants, distances = _nearby_restaurants(request, location)
+        restaurant_ids = [restaurant.id for restaurant in restaurants]
     confirmed_statuses = [
         Order.Status.PLACED,
         Order.Status.PAID,
@@ -967,10 +1104,10 @@ def popular_foods(_request):
     base_query = Food.objects.filter(
         available=True,
         restaurant__approved=True,
-        restaurant_id__in=_accepting_restaurant_ids(),
+        restaurant_id__in=restaurant_ids,
     ).filter(Q(stock_quantity__isnull=True) | Q(stock_quantity__gt=0)).exclude(category_id__in=_non_veg_category_ids()).select_related(
         "restaurant", "category"
-    )
+    ).prefetch_related("images")
     ranked_foods = list(
         base_query.annotate(
             order_count=Sum(
@@ -981,13 +1118,16 @@ def popular_foods(_request):
         .filter(order_count__gt=0)
         .order_by("-order_count", "name")[:4]
     )
-    foods = ranked_foods
-    if len(foods) < 4:
-        ranked_ids = [food.id for food in foods]
-        foods += list(
+    food_list = ranked_foods
+    if len(food_list) < 4:
+        ranked_ids = [food.id for food in food_list]
+        food_list += list(
             base_query.exclude(id__in=ranked_ids)
-            .order_by("name")[: 4 - len(foods)]
+            .order_by("name")[: 4 - len(food_list)]
         )
+    food_list.sort(
+        key=lambda food: (distances.get(food.restaurant_id, float("inf")), food.name.casefold())
+    )
 
     return JsonResponse(
         [
@@ -995,16 +1135,26 @@ def popular_foods(_request):
                 "id": food.id,
                 "name": food.name,
                 "description": food.description,
-                "image": food.image,
+                "image": _food_image_url(food, request),
+                "images": _food_images_payload(food, request),
                 "price": float(food.price),
                 "restaurantId": food.restaurant_id,
                 "restaurantName": food.restaurant.name,
                 "categoryId": food.category_id,
+                "category": food.category.name if food.category else "",
                 "orderCount": int(getattr(food, "order_count", 0) or 0),
+                "distance_km": (
+                    round(distances[food.restaurant_id], 1)
+                    if food.restaurant_id in distances
+                    else None
+                ),
                 "variants": _grocery_options(food),
                 "addons": food.addons or [],
+                "available": food.available,
+                "restaurantOpen": food.restaurant.accepts_orders_now(),
+                "quantityUnit": food.quantity_unit,
             }
-            for food in foods
+            for food in food_list
         ],
         safe=False,
     )
@@ -1012,49 +1162,21 @@ def popular_foods(_request):
 
 @require_GET
 def customer_restaurants(request):
-    city = request.GET.get("city", "").strip()
-    pincode = request.GET.get("pincode", "").strip()
-    nearby_landmark = request.GET.get("nearbyLandmark", "").strip()
-    market = request.GET.get("market", "").strip()
     try:
-        latitude, longitude = _coordinates_from_data(request.GET)
+        location = _discovery_context(request)
     except ValueError as error:
         return _error(str(error))
-    has_coordinates = latitude is not None
-    if not has_coordinates and (not city or not pincode):
-        return _error(
-            "Share your location or enter your city and 6-digit pincode."
-        )
-    if pincode and (not pincode.isdigit() or len(pincode) != 6):
-        return _error("Enter a valid 6-digit pincode.")
-    if len(city) > 100 or len(nearby_landmark) > 160 or len(market) > 160:
+    if location is None:
+        return JsonResponse({"restaurants": [], "location_required": True})
+    nearby_landmark = request.GET.get("nearbyLandmark", "").strip()
+    market = request.GET.get("market", "").strip()
+    if len(nearby_landmark) > 160 or len(market) > 160:
         return _error("Location details are too long.")
 
-    restaurants = Restaurant.objects.filter(
-        approved=True,
-        id__in=_accepting_restaurant_ids(),
-        foods__available=True,
-    ).filter(Q(foods__stock_quantity__isnull=True) | Q(foods__stock_quantity__gt=0)).distinct().prefetch_related("foods__category")
-    if not has_coordinates:
-        restaurants = restaurants.filter(
-            Q(city__iexact=city) | Q(pincode=pincode)
-        )
-
-    restaurant_list = list(restaurants)
-
-    def restaurant_distance(restaurant):
-        if (
-            has_coordinates
-            and restaurant.latitude is not None
-            and restaurant.longitude is not None
-        ):
-            return _distance_km(
-                latitude,
-                longitude,
-                restaurant.latitude,
-                restaurant.longitude,
-            )
-        return None
+    restaurant_list, distances = _nearby_restaurants(request, location)
+    has_coordinates = location["latitude"] is not None
+    city = location["city"]
+    pincode = location["pincode"]
 
     def location_match(restaurant):
         landmark_match = bool(
@@ -1070,9 +1192,8 @@ def customer_restaurants(request):
         return landmark_match, market_match, pincode_match, city_match
 
     def location_sort_key(restaurant):
-        distance = restaurant_distance(restaurant)
-        if distance is not None:
-            return 0, distance, restaurant.name.casefold()
+        if has_coordinates:
+            return 0, distances[restaurant.id], restaurant.name.casefold()
         matches = location_match(restaurant)
         supplied = (nearby_landmark, market, pincode, city)
         priority = tuple(
@@ -1082,15 +1203,16 @@ def customer_restaurants(request):
         )
         return (1, *priority, restaurant.name.casefold())
 
-    restaurant_list.sort(key=location_sort_key)
+    if not has_coordinates:
+        restaurant_list.sort(key=location_sort_key)
 
     return JsonResponse(
         {
             "restaurants": [
                 {
                     "proximityMatch": (
-                        f"{restaurant_distance(restaurant):.1f} km away"
-                        if restaurant_distance(restaurant) is not None
+                        f"{distances[restaurant.id]:.1f} km away"
+                        if restaurant.id in distances
                         else "Nearby landmark"
                         if location_match(restaurant)[0]
                         else "Same market"
@@ -1119,8 +1241,13 @@ def customer_restaurants(request):
                         else None
                     ),
                     "distanceKm": (
-                        round(restaurant_distance(restaurant), 2)
-                        if restaurant_distance(restaurant) is not None
+                        round(distances[restaurant.id], 2)
+                        if restaurant.id in distances
+                        else None
+                    ),
+                    "distance_km": (
+                        round(distances[restaurant.id], 1)
+                        if restaurant.id in distances
                         else None
                     ),
                     "logo": _restaurant_logo_url(restaurant),
@@ -1142,18 +1269,31 @@ def customer_restaurants(request):
 
 @require_GET
 def foods(request):
+    restaurant_id = request.GET.get("restaurantId")
+    if restaurant_id:
+        try:
+            restaurant_id = int(restaurant_id)
+        except ValueError:
+            return _error("restaurantId must be a number.")
+    try:
+        location = _discovery_context(request)
+    except ValueError as error:
+        return _error(str(error))
+    if (
+        location is None
+        and not restaurant_id
+        and _location_contract_requested(request)
+    ):
+        return JsonResponse({"foods": [], "location_required": True})
+
     queryset = Food.objects.filter(
         available=True,
         restaurant__approved=True,
         restaurant_id__in=_accepting_restaurant_ids(),
     ).filter(Q(stock_quantity__isnull=True) | Q(stock_quantity__gt=0)).exclude(category_id__in=_non_veg_category_ids()).select_related(
         "restaurant", "category"
-    )
-    try:
-        latitude, longitude = _coordinates_from_data(request.GET)
-    except ValueError as error:
-        return _error(str(error))
-    has_coordinates = latitude is not None
+    ).prefetch_related("images")
+    has_coordinates = bool(location and location["latitude"] is not None and not restaurant_id)
     category_id = request.GET.get("categoryId")
     if category_id:
         try:
@@ -1161,13 +1301,15 @@ def foods(request):
         except ValueError:
             return _error("categoryId must be a number.")
         queryset = queryset.filter(category_id=category_id)
-    restaurant_id = request.GET.get("restaurantId")
     if restaurant_id:
-        try:
-            restaurant_id = int(restaurant_id)
-        except ValueError:
-            return _error("restaurantId must be a number.")
         queryset = queryset.filter(restaurant_id=restaurant_id)
+        distances = {}
+    elif location:
+        nearby_restaurants, distances = _nearby_restaurants(request, location)
+        restaurant_ids = [restaurant.id for restaurant in nearby_restaurants]
+        queryset = queryset.filter(restaurant_id__in=restaurant_ids)
+    else:
+        distances = {}
     search = request.GET.get("search", "").strip()
     if search:
         queryset = queryset.filter(
@@ -1179,28 +1321,19 @@ def foods(request):
     if has_coordinates:
         food_list.sort(
             key=lambda food: (
-                0
-                if food.restaurant.latitude is not None
-                and food.restaurant.longitude is not None
-                else 1,
-                _distance_km(
-                    latitude,
-                    longitude,
-                    food.restaurant.latitude,
-                    food.restaurant.longitude,
-                )
-                if food.restaurant.latitude is not None
-                and food.restaurant.longitude is not None
-                else 0,
+                distances.get(food.restaurant_id, float("inf")),
                 food.name.casefold(),
             )
         )
+    else:
+        food_list.sort(key=lambda food: (food.restaurant.name.casefold(), food.name.casefold()))
     data = [
         {
             "id": food.id,
             "name": food.name,
             "description": food.description,
-            "image": food.image,
+            "image": _food_image_url(food, request),
+            "images": _food_images_payload(food, request),
             "price": float(food.price),
             "variants": _grocery_options(food),
             "addons": food.addons or [],
@@ -1208,6 +1341,10 @@ def foods(request):
             "restaurantId": food.restaurant_id,
             "restaurantName": food.restaurant.name,
             "categoryId": food.category_id,
+            "category": food.category.name if food.category else "",
+            "available": food.available,
+            "restaurantOpen": food.restaurant.accepts_orders_now(),
+            "restaurantAcceptingOrders": food.restaurant.accepts_orders_now(),
             "restaurantLatitude": (
                 float(food.restaurant.latitude)
                 if food.restaurant.latitude is not None
@@ -1221,8 +1358,8 @@ def foods(request):
             "restaurantDistanceKm": (
                 round(
                     _distance_km(
-                        latitude,
-                        longitude,
+                        location["latitude"],
+                        location["longitude"],
                         food.restaurant.latitude,
                         food.restaurant.longitude,
                     ),
@@ -1233,10 +1370,40 @@ def foods(request):
                 and food.restaurant.longitude is not None
                 else None
             ),
+            "distance_km": (
+                round(distances[food.restaurant_id], 1)
+                if food.restaurant_id in distances
+                else None
+            ),
         }
         for food in food_list
     ]
     return JsonResponse(data, safe=False)
+
+
+@require_GET
+def customer_food_detail(request, food_id):
+    food = get_object_or_404(
+        Food.objects.select_related("restaurant", "category").prefetch_related("images"),
+        id=food_id,
+    )
+    return JsonResponse({
+        "id": food.id,
+        "name": food.name,
+        "description": food.description,
+        "image": _food_image_url(food, request),
+        "images": _food_images_payload(food, request),
+        "price": float(food.price),
+        "variants": food.variants or [],
+        "addons": food.addons or [],
+        "quantityUnit": food.quantity_unit,
+        "category": food.category.name if food.category else "",
+        "categoryId": food.category_id,
+        "available": food.available,
+        "restaurantId": food.restaurant_id,
+        "restaurantName": food.restaurant.name,
+        "restaurantOpen": food.restaurant.accepts_orders_now(),
+    })
 
 
 def _order_items(data):
@@ -1570,7 +1737,7 @@ def order_detail(request, order_id):
     order = get_object_or_404(Order, id=order_id, customer=request.user)
     order = (
         Order.objects.select_related("restaurant", "delivery_partner")
-        .prefetch_related("items")
+        .prefetch_related("items__food__images")
         .get(id=order.id)
     )
     data = {
@@ -1655,7 +1822,8 @@ def order_detail(request, order_id):
                 "name": item.food_name,
                 "price": float(item.unit_price),
                 "quantity": float(item.quantity),
-                "image": item.food.image,
+                "image": _food_image_url(item.food, request),
+                "images": _food_images_payload(item.food, request),
                 "variantId": item.variant_id,
                 "addons": item.addons,
             }
@@ -2300,16 +2468,14 @@ def restaurant_reports(request):
 
 
 def _product_payload(food, request=None):
-    image_url = food.image_file.url if food.image_file else food.image
-    if food.image_file and request is not None:
-        image_url = request.build_absolute_uri(image_url)
     return {
         "id": food.id,
         "name": food.name,
         "category": food.category.name if food.category else "",
         "categoryId": food.category_id,
         "description": food.description,
-        "image": image_url,
+        "image": _food_image_url(food, request),
+        "images": _food_images_payload(food, request),
         "price": float(food.price),
         "available": food.available,
         "stockQuantity": food.stock_quantity,
@@ -2317,6 +2483,195 @@ def _product_payload(food, request=None):
         "quantityUnit": food.quantity_unit,
         "addons": food.addons,
     }
+
+
+def _product_uploads(request, file_collection=None):
+    file_collection = file_collection or request.FILES
+    uploaded_files = file_collection.getlist("productImageFiles")
+    replace_cover = False
+    if not uploaded_files:
+        legacy_upload = file_collection.get("productImageFile")
+        uploaded_files = [legacy_upload] if legacy_upload else []
+        replace_cover = bool(legacy_upload)
+    if len(uploaded_files) > settings.MAX_FOOD_IMAGES:
+        return None, f"Choose no more than {settings.MAX_FOOD_IMAGES} product photos.", replace_cover
+    normalized_files = []
+    for uploaded in uploaded_files:
+        upload_error = _product_image_upload_error(uploaded)
+        if upload_error:
+            return None, upload_error, replace_cover
+        normalized = compress_upload(uploaded)
+        if normalized is None:
+            return None, "Product image could not be processed.", replace_cover
+        normalized_files.append(normalized)
+    return normalized_files, None, replace_cover
+
+
+def _parse_image_ids(value, label):
+    if value in (None, ""):
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            value = [item.strip() for item in value.split(",") if item.strip()]
+    if not isinstance(value, list):
+        raise ValueError(f"{label} must be a list.")
+    result = []
+    for image_id in value:
+        if image_id == "legacy":
+            if "legacy" in result:
+                raise ValueError(f"{label} contains a duplicate photo id.")
+            result.append("legacy")
+            continue
+        try:
+            parsed = int(image_id)
+        except (TypeError, ValueError):
+            raise ValueError(f"{label} contains an invalid photo id.")
+        if parsed <= 0 or parsed in result:
+            raise ValueError(f"{label} contains an invalid photo id.")
+        result.append(parsed)
+    return result
+
+
+def _parse_image_order(value):
+    if value in (None, ""):
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            raise ValueError("Photo order must be a JSON list.")
+    if not isinstance(value, list):
+        raise ValueError("Photo order must be a list.")
+    normalized = []
+    for value_id in value:
+        value_id = str(value_id)
+        if value_id == "legacy" or (
+            value_id.startswith("new:")
+            and value_id[4:].isdigit()
+        ):
+            normalized.append(value_id)
+            continue
+        try:
+            parsed = int(value_id)
+        except ValueError:
+            raise ValueError("Photo order contains an invalid photo id.")
+        if parsed <= 0:
+            raise ValueError("Photo order contains an invalid photo id.")
+        normalized.append(str(parsed))
+    if len(normalized) != len(set(normalized)):
+        raise ValueError("Photo order contains duplicate photo ids.")
+    return normalized
+
+
+def _apply_food_images(
+    food,
+    uploads,
+    remove_ids,
+    image_order=None,
+    replacement_url=None,
+    replace_cover=False,
+):
+    existing = list(food.images.all())
+    existing_by_id = {image.id: image for image in existing}
+    legacy_file = bool(food.image_file and not existing)
+    legacy_cover = bool((food.image_file or food.image) and not existing)
+    remove_set = set(remove_ids)
+    if "legacy" in remove_set and not legacy_cover:
+        return _error("The selected legacy photo no longer exists.")
+    unknown_ids = remove_set.difference({"legacy"}, existing_by_id)
+    if unknown_ids:
+        return _error("One or more selected photos no longer exist.")
+    if replacement_url is not None:
+        remove_set.update(existing_by_id)
+        if legacy_file:
+            remove_set.add("legacy")
+    elif replace_cover and uploads:
+        if existing:
+            remove_set.add(existing[0].id)
+        elif legacy_cover:
+            remove_set.add("legacy")
+    remaining_count = len(existing) - len(remove_set.intersection(existing_by_id))
+    if legacy_cover and "legacy" not in remove_set:
+        remaining_count += 1
+    if remaining_count + len(uploads) > settings.MAX_FOOD_IMAGES:
+        return _error(f"A product can have at most {settings.MAX_FOOD_IMAGES} photos.")
+
+    old_cover_name = food.image_file.name if food.image_file else ""
+    image_storage = food._meta.get_field("image_file").storage
+    for image_id in remove_set.intersection(existing_by_id):
+        existing_by_id[image_id].delete()
+
+    if legacy_file and "legacy" not in remove_set and uploads:
+        legacy_image = FoodImage.objects.create(
+            food=food,
+            image_file=food.image_file.name,
+            position=0,
+        )
+        existing.append(legacy_image)
+    elif legacy_cover and "legacy" in remove_set:
+        food.image_file = None
+        food.image = ""
+        if old_cover_name:
+            try:
+                image_storage.delete(old_cover_name)
+            except Exception:
+                logger.exception("Could not delete legacy product image %s", old_cover_name)
+
+    if replacement_url is not None:
+        food.image = replacement_url
+        food.image_file = None
+        if old_cover_name:
+            try:
+                image_storage.delete(old_cover_name)
+            except Exception:
+                logger.exception("Could not delete replaced product image %s", old_cover_name)
+
+    current_images = list(food.images.order_by("position", "id"))
+    new_images = []
+    for index, uploaded in enumerate(uploads):
+        image = FoodImage(food=food, position=len(current_images) + index)
+        image.image_file.save(uploaded.name, uploaded, save=False)
+        image.save()
+        new_images.append(image)
+
+    all_images = (
+        new_images + current_images
+        if replace_cover and uploads
+        else current_images + new_images
+    )
+    if image_order is not None and all_images:
+        image_by_key = {str(image.id): image for image in all_images}
+        if legacy_file and "legacy" not in remove_set and existing:
+            image_by_key["legacy"] = existing[0]
+        for index, image in enumerate(new_images):
+            image_by_key[f"new:{index}"] = image
+        ordered = []
+        for image_key in image_order:
+            image = image_by_key.get(image_key)
+            if image and image not in ordered:
+                ordered.append(image)
+        ordered.extend(image for image in all_images if image not in ordered)
+        all_images = ordered
+
+    for position, image in enumerate(all_images):
+        if image.position != position:
+            image.position = position
+            image.save(update_fields=["position"])
+    if all_images:
+        food.image_file = all_images[0].image_file.name
+    elif remove_set or replacement_url is not None:
+        food.image_file = None
+    if replacement_url is not None:
+        food.image = replacement_url
+    food.save(update_fields=["image_file", "image"])
+    return None
+
+
+def _refresh_product_payload(food_id, request):
+    food = Food.objects.select_related("category").prefetch_related("images").get(pk=food_id)
+    return _product_payload(food, request)
 
 
 def _parse_menu_options(value, label, allow_empty=True):
@@ -2386,26 +2741,32 @@ def restaurant_products(request):
     if error:
         return error
     if request.method == "GET":
-        products = restaurant.foods.select_related("category").order_by("name")
+        products = restaurant.foods.select_related("category").prefetch_related("images").order_by("name")
         return JsonResponse([_product_payload(food, request) for food in products], safe=False)
     try:
         data = _json_body(request) if request.content_type == "application/json" else request.POST
     except ValueError as error:
         return _error(str(error))
+    client_request_id = str(
+        data.get("clientRequestId", data.get("client_request_id", ""))
+    ).strip() or None
+    if client_request_id and len(client_request_id) > 64:
+        return _error("clientRequestId must be 64 characters or fewer.")
+    if client_request_id:
+        previous = restaurant.foods.select_related("category").prefetch_related(
+            "images"
+        ).filter(client_request_id=client_request_id).first()
+        if previous:
+            return JsonResponse(_product_payload(previous, request))
+
     name = data.get("productName", "").strip()
     category_name = data.get("productCategory", "").strip()
     quantity_unit = data.get("quantityUnit", "").strip()
     description = data.get("productDescription", "").strip()
     image = data.get("productImage", "").strip()
-    uploaded_image = request.FILES.get("productImageFile")
-    if uploaded_image:
-        upload_error = _product_image_upload_error(uploaded_image)
-        if upload_error:
-            return _error(upload_error)
-        normalized_image = compress_upload(uploaded_image)
-        if normalized_image is None:
-            return _error("Product image could not be processed.")
-        uploaded_image = normalized_image
+    uploaded_images, upload_error, _replace_cover = _product_uploads(request)
+    if upload_error:
+        return _error(upload_error)
     raw_stock = data.get("stockQuantity", "").strip()
     try:
         stock_quantity = Decimal(raw_stock) if raw_stock else None
@@ -2428,36 +2789,53 @@ def restaurant_products(request):
         return _error("Choose kg or piece as the quantity unit.")
     if not price.is_finite() or price <= 0:
         return _error("Product price must be greater than zero.")
-    if image and not uploaded_image:
+    if image and not uploaded_images:
         try:
             URLValidator(schemes=["http", "https"])(image)
         except ValidationError:
             return _error("Product image must be a valid HTTP or HTTPS URL.")
-    with transaction.atomic():
-        category = Category.objects.filter(name__iexact=category_name).first()
-        if category is None:
-            category = Category.objects.create(name=category_name)
-        food = Food(
-            restaurant=restaurant,
-            category=category,
-            name=name,
-            description=description,
-            image=image,
-            price=price,
-            stock_quantity=stock_quantity,
-            available=stock_quantity != 0,
-            variants=variants,
-            quantity_unit=quantity_unit,
-            addons=addons,
-        )
-        if uploaded_image:
-            food.image_file.save(uploaded_image.name, uploaded_image, save=False)
-        try:
-            food.full_clean()
-        except ValidationError as validation_error:
-            return _error("; ".join(validation_error.messages))
-        food.save()
-    return JsonResponse(_product_payload(food, request), status=201)
+    try:
+        with transaction.atomic():
+            if client_request_id:
+                previous = restaurant.foods.select_related("category").prefetch_related(
+                    "images"
+                ).filter(client_request_id=client_request_id).first()
+                if previous:
+                    return JsonResponse(_product_payload(previous, request))
+            category = Category.objects.filter(name__iexact=category_name).first()
+            if category is None:
+                category = Category.objects.create(name=category_name)
+            food = Food(
+                restaurant=restaurant,
+                category=category,
+                name=name,
+                description=description,
+                image=image,
+                price=price,
+                stock_quantity=stock_quantity,
+                available=stock_quantity != 0,
+                variants=variants,
+                quantity_unit=quantity_unit,
+                addons=addons,
+                client_request_id=client_request_id,
+            )
+            try:
+                food.full_clean()
+            except ValidationError as validation_error:
+                return _error("; ".join(validation_error.messages))
+            food.save()
+            image_error = _apply_food_images(food, uploaded_images, [])
+            if image_error:
+                return image_error
+    except IntegrityError:
+        if client_request_id:
+            previous = restaurant.foods.select_related("category").prefetch_related(
+                "images"
+            ).filter(client_request_id=client_request_id).first()
+            if previous:
+                return JsonResponse(_product_payload(previous, request))
+        raise
+    return JsonResponse(_refresh_product_payload(food.id, request), status=201)
 
 
 @csrf_protect
@@ -2466,7 +2844,11 @@ def restaurant_product_detail(request, food_id):
     restaurant, error = _restaurant_for_request(request)
     if error:
         return error
-    food = get_object_or_404(Food, id=food_id, restaurant=restaurant)
+    food = get_object_or_404(
+        Food.objects.select_related("category").prefetch_related("images"),
+        id=food_id,
+        restaurant=restaurant,
+    )
     if request.method == "DELETE":
         if OrderItem.objects.filter(food=food).exists():
             food.available = False
@@ -2490,18 +2872,14 @@ def restaurant_product_detail(request, food_id):
     name = str(data.get("name", food.name)).strip()
     description = str(data.get("description", food.description)).strip()
     image = str(data.get("image", food.image)).strip()
-    uploaded_image = uploaded_files.get("productImageFile")
-    if uploaded_image:
-        upload_error = _product_image_upload_error(uploaded_image)
-        if upload_error:
-            return _error(upload_error)
-        normalized_image = compress_upload(uploaded_image)
-        if normalized_image is None:
-            return _error("Product image could not be processed.")
-        uploaded_image = normalized_image
+    uploaded_images, upload_error, replace_cover = _product_uploads(
+        request, uploaded_files
+    )
+    if upload_error:
+        return _error(upload_error)
     if not name or len(name) > 160 or len(description) > 2000:
         return _error("Product name and description are required and within the allowed length.")
-    if image and not uploaded_image:
+    if image and not uploaded_images:
         try:
             URLValidator(schemes=["http", "https"])(image)
         except ValidationError:
@@ -2529,17 +2907,15 @@ def restaurant_product_detail(request, food_id):
         addons = _parse_menu_options(data.get("addons", food.addons), "Add-ons")
     except ValueError as error:
         return _error(str(error))
+    try:
+        remove_image_ids = _parse_image_ids(data.get("removeImageIds", ""), "removeImageIds")
+        image_order = _parse_image_order(data.get("imageOrder"))
+    except ValueError as error:
+        return _error(str(error))
     food.name = name
     food.description = description
-    old_image_name = food.image_file.name if uploaded_image and food.image_file else ""
-    if "image" in data and not uploaded_image:
+    if uploaded_images and "image" in data and image:
         food.image = image
-        old_image_name = food.image_file.name if food.image_file else ""
-        food.image_file = None
-    elif uploaded_image:
-        food.image_file.save(uploaded_image.name, uploaded_image, save=False)
-        if "image" in data and image:
-            food.image = image
     food.price = price
     food.category = category
     quantity_unit = str(data.get("quantityUnit", "kg" if category and category.slug in {"groceries", "fruits", "vegetables"} else "piece"))
@@ -2560,13 +2936,46 @@ def restaurant_product_detail(request, food_id):
         food.full_clean()
     except ValidationError as error:
         return _error(" ".join(error.messages))
-    food.save()
-    if old_image_name and old_image_name != food.image_file.name:
-        try:
-            food.image_file.storage.delete(old_image_name)
-        except Exception:
-            logger.exception("Could not delete replaced product image %s", old_image_name)
-    return JsonResponse(_product_payload(food, request))
+    replacement_url = image if "image" in data and not uploaded_images else None
+    with transaction.atomic():
+        image_error = _apply_food_images(
+            food,
+            uploaded_images,
+            remove_image_ids,
+            image_order=image_order,
+            replacement_url=replacement_url,
+            replace_cover=replace_cover,
+        )
+        if image_error:
+            return image_error
+        food.save()
+    return JsonResponse(_refresh_product_payload(food.id, request))
+
+
+@csrf_protect
+@require_http_methods(["DELETE"])
+def restaurant_product_image_detail(request, food_id, image_id):
+    restaurant, error = _restaurant_for_request(request)
+    if error:
+        return error
+    food = get_object_or_404(
+        Food.objects.select_related("category").prefetch_related("images"),
+        id=food_id,
+        restaurant=restaurant,
+    )
+    image = get_object_or_404(FoodImage, id=image_id, food=food)
+    image.delete()
+    for position, remaining in enumerate(food.images.order_by("position", "id")):
+        if remaining.position != position:
+            remaining.position = position
+            remaining.save(update_fields=["position"])
+    cover = food.images.order_by("position", "id").first()
+    food.image_file = cover.image_file.name if cover else None
+    food.save(update_fields=["image_file"])
+    return JsonResponse(_product_payload(
+        Food.objects.select_related("category").prefetch_related("images").get(pk=food.id),
+        request,
+    ))
 
 
 def restaurant_orders(request):

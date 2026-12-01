@@ -212,6 +212,7 @@ class Food(models.Model):
     description = models.TextField(blank=True)
     image = models.URLField(blank=True)
     image_file = models.ImageField(upload_to="food-images/", blank=True)
+    client_request_id = models.CharField(max_length=64, null=True, blank=True)
     price = models.DecimalField(
         max_digits=10, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))]
     )
@@ -220,6 +221,44 @@ class Food(models.Model):
     quantity_unit = models.CharField(max_length=8, choices=[("piece", "Piece"), ("kg", "Kilogram")], default="piece")
     variants = models.JSONField(default=list, blank=True)
     addons = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["restaurant", "client_request_id"],
+                condition=models.Q(client_request_id__isnull=False),
+                name="unique_restaurant_food_client_request_id",
+            )
+        ]
+
+    def delete(self, *args, **kwargs):
+        image_fields = [self.image_file] if self.image_file else []
+        image_fields.extend(image.image_file for image in self.images.all() if image.image_file)
+        result = super().delete(*args, **kwargs)
+        deleted_names = set()
+        for image_field in image_fields:
+            image_name = image_field.name
+            if not image_name or image_name in deleted_names:
+                continue
+            deleted_names.add(image_name)
+            try:
+                image_field.storage.delete(image_name)
+            except Exception:
+                logger.exception("Could not delete product image %s", image_name)
+        return result
+
+    def __str__(self):
+        return f"{self.name} ({self.restaurant.name})"
+
+
+class FoodImage(models.Model):
+    food = models.ForeignKey(Food, on_delete=models.CASCADE, related_name="images")
+    image_file = models.ImageField(upload_to="food-images/")
+    position = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["position", "id"]
 
     def delete(self, *args, **kwargs):
         image_field = self.image_file
@@ -231,9 +270,6 @@ class Food(models.Model):
             except Exception:
                 logger.exception("Could not delete product image %s", image_name)
         return result
-
-    def __str__(self):
-        return f"{self.name} ({self.restaurant.name})"
 
 
 class PricingSettings(models.Model):

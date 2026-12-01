@@ -16,7 +16,7 @@ from django.core.files.base import ContentFile
 from django.core.files.storage import FileSystemStorage
 from django.core.management import call_command
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.http import Http404
+from django.http import Http404, JsonResponse
 from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -24,7 +24,7 @@ from PIL import Image
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import AccountProfile, Category, Food, Order, OrderItem, PricingSettings, Restaurant
+from .models import AccountProfile, Category, Food, FoodImage, Order, OrderItem, PricingSettings, Restaurant
 from ramjicart.urls import uploaded_media
 
 
@@ -140,6 +140,65 @@ class DeliveryCartAPITests(TestCase):
         self.assertEqual(response.json()["redirect"], "/login.html")
         self.assertNotIn("sessionid", response.cookies)
 
+    @override_settings(FIREBASE_AUTH_ENABLED=True)
+    @patch(
+        "orders.views._firebase_identity",
+        return_value=(
+            None,
+            JsonResponse({"message": "Firebase sign-in could not be verified."}, status=401),
+        ),
+    )
+    def test_invalid_firebase_token_is_rejected_by_register_and_login(self, _identity):
+        registration = self.client.post(
+            "/api/auth/register",
+            {
+                "fullname": "Unverified Customer",
+                "email": "unverified@example.test",
+                "mobile": "9333333333",
+                "firebaseIdToken": "invalid-token",
+                "loginImmediately": True,
+            },
+            format="json",
+        )
+        self.assertEqual(registration.status_code, 401)
+        self.assertFalse(
+            get_user_model().objects.filter(email="unverified@example.test").exists()
+        )
+
+        login = self.client.post(
+            "/api/auth/login",
+            {"firebaseIdToken": "invalid-token", "expectedRole": "customer"},
+            format="json",
+        )
+        self.assertEqual(login.status_code, 401)
+
+    @override_settings(FIREBASE_AUTH_ENABLED=True)
+    @patch(
+        "orders.views._firebase_identity",
+        return_value=({"uid": "verified-google-user", "email": "google@example.test"}, None),
+    )
+    def test_google_registration_returns_tokens_for_immediate_login(self, _identity):
+        response = self.client.post(
+            "/api/auth/register",
+            {
+                "fullname": "Google Customer",
+                "email": "google@example.test",
+                "mobile": "9333333333",
+                "firebaseIdToken": "verified-token",
+                "loginImmediately": True,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.json())
+        self.assertIn("accessToken", response.json())
+        self.assertIn("refreshToken", response.json())
+        self.assertNotEqual(response.json()["redirect"], "/login.html")
+        self.assertEqual(
+            AccountProfile.objects.get(user__email="google@example.test").firebase_uid,
+            "verified-google-user",
+        )
+
     def test_public_menu_returns_absolute_image_url(self):
         response = self.client.get("/api/customer/foods")
         self.assertEqual(response.status_code, 200)
@@ -148,6 +207,196 @@ class DeliveryCartAPITests(TestCase):
         )
         self.assertEqual(response.json()[0]["variants"][0]["id"], "large")
         self.assertEqual(response.json()[0]["addons"][0]["id"], "cheese")
+
+    def test_food_list_requires_location_only_for_v2_clients(self):
+        legacy = self.client.get("/api/customer/foods")
+        self.assertEqual(legacy.status_code, 200)
+        self.assertIsInstance(legacy.json(), list)
+        self.assertTrue(any(item["id"] == self.food.id for item in legacy.json()))
+
+        modern = self.client.get("/api/customer/foods?v=2")
+        self.assertEqual(modern.status_code, 200)
+        self.assertEqual(
+            modern.json(), {"foods": [], "location_required": True}
+        )
+
+        direct_menu = self.client.get(
+            f"/api/customer/foods?restaurantId={self.restaurant.id}&v=2"
+        )
+        self.assertEqual(direct_menu.status_code, 200)
+        self.assertIsInstance(direct_menu.json(), list)
+        self.assertTrue(
+            any(item["id"] == self.food.id for item in direct_menu.json())
+        )
+
+    @override_settings(CUSTOMER_DISCOVERY_RADIUS_KM=8)
+    def test_food_radius_filters_inside_outside_and_missing_coordinates(self):
+        self.restaurant.latitude = Decimal("28.613900")
+        self.restaurant.longitude = Decimal("77.209000")
+        self.restaurant.save(update_fields=["latitude", "longitude"])
+
+        inside = self.client.get(
+            "/api/customer/foods?latitude=28.600000&longitude=77.200000&v=2"
+        )
+        self.assertEqual(inside.status_code, 200)
+        self.assertTrue(any(item["id"] == self.food.id for item in inside.json()))
+
+        self.restaurant.latitude = Decimal("30.000000")
+        self.restaurant.longitude = Decimal("77.200000")
+        self.restaurant.save(update_fields=["latitude", "longitude"])
+        outside = self.client.get(
+            "/api/customer/foods?latitude=28.600000&longitude=77.200000&v=2"
+        )
+        self.assertEqual(outside.status_code, 200)
+        self.assertFalse(any(item["id"] == self.food.id for item in outside.json()))
+
+        self.restaurant.latitude = None
+        self.restaurant.longitude = None
+        self.restaurant.save(update_fields=["latitude", "longitude"])
+        missing_coordinates = self.client.get(
+            "/api/customer/foods?latitude=28.600000&longitude=77.200000&v=2"
+        )
+        self.assertEqual(missing_coordinates.status_code, 200)
+        self.assertFalse(
+            any(item["id"] == self.food.id for item in missing_coordinates.json())
+        )
+
+    @override_settings(CUSTOMER_DISCOVERY_RADIUS_KM=8)
+    def test_distance_payload_is_additive_and_nearest_first(self):
+        self.restaurant.latitude = Decimal("28.613900")
+        self.restaurant.longitude = Decimal("77.209000")
+        self.restaurant.city = "Distance City"
+        self.restaurant.save(update_fields=["latitude", "longitude", "city"])
+        farther_restaurant = Restaurant.objects.create(
+            name="Farther Kitchen",
+            email="farther@example.test",
+            approved=True,
+            accepting_orders=True,
+            latitude=Decimal("28.620000"),
+            longitude=Decimal("77.209000"),
+            city="Distance City",
+        )
+        farther_food = Food.objects.create(
+            restaurant=farther_restaurant,
+            category=self.category,
+            name="Farther meal",
+            price=Decimal("120.00"),
+            stock_quantity=Decimal("5"),
+        )
+        query = "?latitude=28.613900&longitude=77.209000&v=2"
+
+        restaurants_response = self.client.get("/api/customer/restaurants" + query)
+        self.assertEqual(restaurants_response.status_code, 200)
+        restaurants_payload = restaurants_response.json()
+        self.assertEqual(set(restaurants_payload), {"restaurants"})
+        restaurant_items = restaurants_payload["restaurants"]
+        self.assertEqual(
+            [item["id"] for item in restaurant_items],
+            [self.restaurant.id, farther_restaurant.id],
+        )
+        self.assertEqual(restaurant_items[0]["distance_km"], 0.0)
+        self.assertGreater(
+            restaurant_items[1]["distance_km"], restaurant_items[0]["distance_km"]
+        )
+        self.assertIn("distanceKm", restaurant_items[0])
+
+        foods_response = self.client.get("/api/customer/foods" + query)
+        self.assertEqual(foods_response.status_code, 200)
+        foods_payload = foods_response.json()
+        self.assertIsInstance(foods_payload, list)
+        self.assertEqual(
+            [item["id"] for item in foods_payload],
+            [self.food.id, farther_food.id],
+        )
+        self.assertEqual(foods_payload[0]["distance_km"], 0.0)
+        self.assertGreater(
+            foods_payload[1]["distance_km"], foods_payload[0]["distance_km"]
+        )
+
+        popular_response = self.client.get("/api/customer/foods/popular" + query)
+        self.assertEqual(popular_response.status_code, 200)
+        popular_payload = popular_response.json()
+        self.assertTrue(all("distance_km" in item for item in popular_payload))
+
+    @override_settings(CUSTOMER_DISCOVERY_RADIUS_KM=8)
+    def test_restaurant_discovery_excludes_over_eight_km_and_missing_coordinates(self):
+        self.restaurant.latitude = Decimal("28.600000")
+        self.restaurant.longitude = Decimal("77.209000")
+        self.restaurant.save(update_fields=["latitude", "longitude"])
+        outside = Restaurant.objects.create(
+            name="Outside Kitchen",
+            email="outside@example.test",
+            approved=True,
+            accepting_orders=True,
+            latitude=Decimal("28.673000"),
+            longitude=Decimal("77.209000"),
+        )
+        Food.objects.create(
+            restaurant=outside,
+            category=self.category,
+            name="Outside meal",
+            price=Decimal("110.00"),
+            stock_quantity=Decimal("5"),
+        )
+        missing = Restaurant.objects.create(
+            name="Missing Coordinates Kitchen",
+            email="missing-coordinates@example.test",
+            approved=True,
+            accepting_orders=True,
+        )
+        Food.objects.create(
+            restaurant=missing,
+            category=self.category,
+            name="Missing coordinates meal",
+            price=Decimal("110.00"),
+            stock_quantity=Decimal("5"),
+        )
+
+        response = self.client.get(
+            "/api/customer/restaurants?latitude=28.600000&longitude=77.209000&v=2"
+        )
+        self.assertEqual(response.status_code, 200)
+        restaurant_items = response.json()["restaurants"]
+        restaurant_ids = [item["id"] for item in restaurant_items]
+        self.assertIn(self.restaurant.id, restaurant_ids)
+        self.assertNotIn(outside.id, restaurant_ids)
+        self.assertNotIn(missing.id, restaurant_ids)
+
+    def test_city_mode_keeps_existing_list_shape_and_null_distance(self):
+        self.restaurant.city = "Distance City"
+        self.restaurant.save(update_fields=["city"])
+        legacy = self.client.get("/api/customer/foods")
+        self.assertEqual(legacy.status_code, 200)
+        self.assertIsInstance(legacy.json(), list)
+
+        response = self.client.get("/api/customer/foods?city=Distance%20City&v=2")
+        self.assertEqual(response.status_code, 200)
+        self.assertIsInstance(response.json(), list)
+        self.assertTrue(response.json())
+        self.assertTrue(all(item["distance_km"] is None for item in response.json()))
+
+        restaurants_response = self.client.get(
+            "/api/customer/restaurants?city=Distance%20City&v=2"
+        )
+        self.assertEqual(restaurants_response.status_code, 200)
+        self.assertEqual(set(restaurants_response.json()), {"restaurants"})
+        self.assertTrue(
+            all(
+                item["distance_km"] is None
+                for item in restaurants_response.json()["restaurants"]
+            )
+        )
+
+    def test_customer_food_detail_contains_legacy_image_and_options(self):
+        response = self.client.get(f"/api/customer/foods/{self.food.id}")
+        self.assertEqual(response.status_code, 200, response.json())
+        payload = response.json()
+        self.assertEqual(payload["id"], self.food.id)
+        self.assertEqual(payload["image"], self.food.image)
+        self.assertEqual(payload["images"], [{"id": "legacy", "url": self.food.image}])
+        self.assertEqual(payload["description"], self.food.description)
+        self.assertEqual(payload["variants"][0]["id"], "large")
+        self.assertEqual(payload["addons"][0]["id"], "cheese")
 
     def test_api_errors_use_detail_and_cart_endpoint_is_removed(self):
         unauthorized = self.client.get("/api/customer/orders/history")
@@ -354,6 +603,213 @@ class RestaurantProductImageUploadTests(TestCase):
         data.update(overrides)
         return data
 
+    def test_customer_food_payload_prefers_image_file_and_falls_back_to_legacy_url(self):
+        uploaded_food = Food.objects.create(
+            restaurant=self.restaurant,
+            category=self.category,
+            name="Uploaded cover",
+            price=Decimal("100"),
+        )
+        uploaded_food.image_file.save(
+            "uploaded.png",
+            ContentFile(self._png_upload().read()),
+            save=True,
+        )
+        legacy_food = Food.objects.create(
+            restaurant=self.restaurant,
+            category=self.category,
+            name="Legacy cover",
+            price=Decimal("100"),
+            image="https://images.example.test/legacy-cover.png",
+        )
+
+        response = self.client.get("/api/customer/foods")
+
+        self.assertEqual(response.status_code, 200, response.json())
+        payload = {item["id"]: item for item in response.json()}
+        uploaded_url = "http://testserver" + uploaded_food.image_file.url
+        self.assertEqual(payload[uploaded_food.id]["image"], uploaded_url)
+        self.assertEqual(payload[legacy_food.id]["image"], legacy_food.image)
+
+    def test_duplicate_create_returns_original_food_for_same_client_request_id(self):
+        request_id = "same-product-submit-uuid"
+        first = self.client.post(
+            "/api/restaurant/products",
+            self._product_data(clientRequestId=request_id, productName="Original name"),
+            format="multipart",
+        )
+        self.assertEqual(first.status_code, 201, first.json())
+
+        duplicate = self.client.post(
+            "/api/restaurant/products",
+            self._product_data(clientRequestId=request_id, productName="Retry name"),
+            format="multipart",
+        )
+
+        self.assertEqual(duplicate.status_code, 200, duplicate.json())
+        self.assertEqual(duplicate.json()["id"], first.json()["id"])
+        self.assertEqual(duplicate.json()["name"], "Original name")
+        self.assertEqual(
+            self.restaurant.foods.filter(client_request_id=request_id).count(), 1
+        )
+
+    def test_multi_upload_accepts_five_and_rejects_six_invalid_and_oversize(self):
+        five_photos = self._product_data(
+            productImageFiles=[self._png_upload(f"photo-{index}.png") for index in range(5)]
+        )
+        accepted = self.client.post(
+            "/api/restaurant/products", five_photos, format="multipart"
+        )
+        self.assertEqual(accepted.status_code, 201, accepted.json())
+        food = self.restaurant.foods.get(pk=accepted.json()["id"])
+        self.assertEqual(food.images.count(), 5)
+        self.assertEqual(
+            food.image_file.name,
+            food.images.order_by("position", "id").first().image_file.name,
+        )
+
+        six_photos = self._product_data(
+            productImageFiles=[self._png_upload(f"extra-{index}.png") for index in range(6)]
+        )
+        rejected_count = self.client.post(
+            "/api/restaurant/products", six_photos, format="multipart"
+        )
+        self.assertEqual(rejected_count.status_code, 400)
+        self.assertEqual(self.restaurant.foods.count(), 1)
+
+        invalid = self.client.post(
+            "/api/restaurant/products",
+            self._product_data(
+                productImageFiles=[
+                    SimpleUploadedFile(
+                        "invalid.png", b"not a PNG image", content_type="image/png"
+                    )
+                ]
+            ),
+            format="multipart",
+        )
+        self.assertEqual(invalid.status_code, 400)
+
+        oversized = self.client.post(
+            "/api/restaurant/products",
+            self._product_data(
+                productImageFiles=[
+                    SimpleUploadedFile(
+                        "oversize.png",
+                        b"\x89PNG\r\n\x1a\n" + b"x" * (3 * 1024 * 1024),
+                        content_type="image/png",
+                    )
+                ]
+            ),
+            format="multipart",
+        )
+        self.assertEqual(oversized.status_code, 400)
+        self.assertEqual(self.restaurant.foods.count(), 1)
+
+    def test_remove_and_cover_change_deletes_only_selected_image(self):
+        created = self.client.post(
+            "/api/restaurant/products",
+            self._product_data(
+                productImageFiles=[
+                    self._png_upload("first.png"),
+                    self._png_upload("second.png"),
+                    self._png_upload("third.png"),
+                ]
+            ),
+            format="multipart",
+        )
+        self.assertEqual(created.status_code, 201, created.json())
+        food = self.restaurant.foods.get(pk=created.json()["id"])
+        images = list(food.images.order_by("position", "id"))
+        first_path = images[0].image_file.path
+        second_path = images[1].image_file.path
+        third_path = images[2].image_file.path
+
+        updated = self.client.put(
+            f"/api/restaurant/products/{food.id}",
+            {
+                "removeImageIds": json.dumps([images[2].id]),
+                "imageOrder": json.dumps([images[1].id, images[0].id]),
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(updated.status_code, 200, updated.json())
+        food.refresh_from_db()
+        self.assertEqual(food.images.count(), 2)
+        self.assertEqual(
+            food.image_file.name,
+            food.images.order_by("position", "id").first().image_file.name,
+        )
+        self.assertEqual(food.image_file.path, second_path)
+        self.assertTrue(os.path.exists(first_path))
+        self.assertTrue(os.path.exists(second_path))
+        self.assertFalse(os.path.exists(third_path))
+
+    def test_product_delete_removes_its_images_but_keeps_other_products_images(self):
+        first = self.client.post(
+            "/api/restaurant/products",
+            self._product_data(
+                productName="Delete these photos",
+                productImageFiles=[
+                    self._png_upload("delete-a.png"),
+                    self._png_upload("delete-b.png"),
+                ],
+            ),
+            format="multipart",
+        )
+        second = self.client.post(
+            "/api/restaurant/products",
+            self._product_data(
+                productName="Keep these photos",
+                productImageFiles=[
+                    self._png_upload("keep-a.png"),
+                    self._png_upload("keep-b.png"),
+                ],
+            ),
+            format="multipart",
+        )
+        self.assertEqual(first.status_code, 201, first.json())
+        self.assertEqual(second.status_code, 201, second.json())
+        first_food = self.restaurant.foods.get(pk=first.json()["id"])
+        second_food = self.restaurant.foods.get(pk=second.json()["id"])
+        first_paths = [image.image_file.path for image in first_food.images.all()]
+        second_paths = [image.image_file.path for image in second_food.images.all()]
+
+        deleted = self.client.delete(f"/api/restaurant/products/{first_food.id}")
+
+        self.assertEqual(deleted.status_code, 200, deleted.json())
+        self.assertFalse(any(os.path.exists(path) for path in first_paths))
+        self.assertTrue(all(os.path.exists(path) for path in second_paths))
+        self.assertTrue(Food.objects.filter(pk=second_food.id).exists())
+
+    def test_other_restaurants_product_cannot_be_edited_or_deleted(self):
+        other_restaurant = Restaurant.objects.create(
+            name="Another Kitchen",
+            email="another-kitchen@example.test",
+            approved=True,
+            accepting_orders=True,
+        )
+        other_food = Food.objects.create(
+            restaurant=other_restaurant,
+            category=self.category,
+            name="Protected meal",
+            price=Decimal("100"),
+        )
+
+        edited = self.client.put(
+            f"/api/restaurant/products/{other_food.id}",
+            {"name": "Tampered", "price": "1"},
+            format="json",
+        )
+        deleted = self.client.delete(f"/api/restaurant/products/{other_food.id}")
+
+        self.assertEqual(edited.status_code, 404)
+        self.assertEqual(deleted.status_code, 404)
+        other_food.refresh_from_db()
+        self.assertEqual(other_food.name, "Protected meal")
+        self.assertTrue(Food.objects.filter(pk=other_food.id).exists())
+
     def test_product_create_and_update_accept_image_files_with_absolute_url(self):
         created = self.client.post(
             "/api/restaurant/products",
@@ -383,9 +839,12 @@ class RestaurantProductImageUploadTests(TestCase):
             updated.json()["image"].startswith("http://testserver/media/food-images/")
         )
         self.assertTrue(updated.json()["image"].endswith(".jpg"))
-        self.assertTrue(
-            self.restaurant.foods.get(id=food_id)
-            .image_file.name.startswith("food-images/")
+        updated_food = self.restaurant.foods.get(id=food_id)
+        self.assertTrue(updated_food.image_file.name.startswith("food-images/"))
+        self.assertEqual(updated_food.images.count(), 1)
+        self.assertEqual(
+            updated_food.images.first().image_file.name,
+            updated_food.image_file.name,
         )
         listed = self.client.get("/api/restaurant/products")
         self.assertEqual(listed.status_code, 200)
