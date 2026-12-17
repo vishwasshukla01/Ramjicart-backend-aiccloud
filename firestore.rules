@@ -1,0 +1,24 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{uid}/fcmTokens/{token} {
+      function isOwner() {
+        return request.auth != null && request.auth.uid == uid;
+      }
+
+      function isValidToken() {
+        return request.resource.data.keys().hasOnly([
+            'token', 'role', 'createdAt', 'lastSeenAt', 'userAgent'
+          ])
+          && request.resource.data.token == token
+          && request.resource.data.role in ['customer', 'restaurant']
+          && request.resource.data.createdAt is timestamp
+          && request.resource.data.lastSeenAt is timestamp
+          && request.resource.data.userAgent is string;
+      }
+
+      allow read, delete: if isOwner();
+      allow create, update: if isOwner() && isValidToken();
+    }
+  }
+}

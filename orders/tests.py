@@ -25,6 +25,7 @@ from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import AccountProfile, Category, Food, FoodImage, Order, OrderItem, PricingSettings, Restaurant
+from .push_notifications import notify_order_status
 from ramjicart.urls import uploaded_media
 
 
@@ -202,6 +203,17 @@ class DeliveryCartAPITests(TestCase):
     def test_public_menu_returns_absolute_image_url(self):
         response = self.client.get("/api/customer/foods")
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            set(response.json()[0]),
+            {
+                "id", "name", "description", "image", "images", "price",
+                "variants", "addons", "quantityUnit", "restaurantId",
+                "restaurantName", "categoryId", "category", "available",
+                "restaurantOpen", "restaurantAcceptingOrders",
+                "restaurantLatitude", "restaurantLongitude",
+                "restaurantDistanceKm", "distance_km",
+            },
+        )
         self.assertEqual(
             response.json()[0]["image"], "https://images.example.test/meal.png"
         )
@@ -391,12 +403,163 @@ class DeliveryCartAPITests(TestCase):
         response = self.client.get(f"/api/customer/foods/{self.food.id}")
         self.assertEqual(response.status_code, 200, response.json())
         payload = response.json()
+        self.assertEqual(
+            set(payload),
+            {
+                "id", "name", "description", "image", "images", "price",
+                "variants", "addons", "quantityUnit", "category", "categoryId",
+                "available", "restaurantId", "restaurantName", "restaurantOpen",
+            },
+        )
         self.assertEqual(payload["id"], self.food.id)
         self.assertEqual(payload["image"], self.food.image)
         self.assertEqual(payload["images"], [{"id": "legacy", "url": self.food.image}])
         self.assertEqual(payload["description"], self.food.description)
         self.assertEqual(payload["variants"][0]["id"], "large")
         self.assertEqual(payload["addons"][0]["id"], "cheese")
+
+    def test_related_foods_exclude_current_and_list_same_restaurant_first(self):
+        self.restaurant.latitude = Decimal("28.613900")
+        self.restaurant.longitude = Decimal("77.209000")
+        self.restaurant.save(update_fields=["latitude", "longitude"])
+        same_restaurant_food = Food.objects.create(
+            restaurant=self.restaurant,
+            category=self.category,
+            name="Another meal",
+            price=Decimal("110.00"),
+        )
+        nearby_restaurant = Restaurant.objects.create(
+            name="Nearby Kitchen",
+            email="nearby@example.test",
+            approved=True,
+            accepting_orders=True,
+            latitude=Decimal("28.620000"),
+            longitude=Decimal("77.209000"),
+            city="Related City",
+            pincode="123456",
+        )
+        nearby_food = Food.objects.create(
+            restaurant=nearby_restaurant,
+            category=self.category,
+            name="Nearby meal",
+            price=Decimal("120.00"),
+            image="https://images.example.test/nearby.png",
+        )
+
+        response = self.client.get(
+            f"/api/customer/foods/{self.food.id}/related"
+            "?lat=28.613900&lng=77.209000"
+        )
+        self.assertEqual(response.status_code, 200, response.json())
+        payload = response.json()
+        self.assertEqual(
+            [item["id"] for item in payload["foods"]],
+            [same_restaurant_food.id, nearby_food.id],
+        )
+        self.assertEqual(
+            [item["relatedType"] for item in payload["foods"]],
+            ["restaurant", "nearby"],
+        )
+        self.assertNotIn(self.food.id, [item["id"] for item in payload["foods"]])
+        self.assertFalse(payload["has_more"])
+        self.assertTrue(payload["foods"][1]["image"].startswith("http"))
+
+        city_response = self.client.get(
+            f"/api/customer/foods/{self.food.id}/related?city=Related%20City"
+        )
+        self.assertEqual(city_response.status_code, 200)
+        city_items = city_response.json()["foods"]
+        self.assertEqual(city_items[-1]["id"], nearby_food.id)
+        self.assertIsNone(city_items[-1]["distance_km"])
+
+    def test_related_food_pagination_and_has_more(self):
+        related_foods = [
+            Food.objects.create(
+                restaurant=self.restaurant,
+                category=self.category,
+                name=f"Related meal {index}",
+                price=Decimal("110.00"),
+            )
+            for index in range(3)
+        ]
+        first = self.client.get(
+            f"/api/customer/foods/{self.food.id}/related?limit=2&offset=0"
+        )
+        second = self.client.get(
+            f"/api/customer/foods/{self.food.id}/related?limit=2&offset=2"
+        )
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(len(first.json()["foods"]), 2)
+        self.assertTrue(first.json()["has_more"])
+        self.assertEqual(len(second.json()["foods"]), 1)
+        self.assertFalse(second.json()["has_more"])
+        first_ids = {item["id"] for item in first.json()["foods"]}
+        second_ids = {item["id"] for item in second.json()["foods"]}
+        self.assertFalse(first_ids.intersection(second_ids))
+        self.assertEqual(first_ids | second_ids, {item.id for item in related_foods})
+
+    @override_settings(CUSTOMER_DISCOVERY_RADIUS_KM=8)
+    def test_related_food_radius_and_missing_location(self):
+        outside = Restaurant.objects.create(
+            name="Outside Related Kitchen",
+            email="outside-related@example.test",
+            approved=True,
+            accepting_orders=True,
+            latitude=Decimal("29.000000"),
+            longitude=Decimal("77.209000"),
+        )
+        outside_food = Food.objects.create(
+            restaurant=outside,
+            category=self.category,
+            name="Outside related meal",
+            price=Decimal("130.00"),
+        )
+        same_restaurant_food = Food.objects.create(
+            restaurant=self.restaurant,
+            category=self.category,
+            name="Same restaurant meal",
+            price=Decimal("110.00"),
+        )
+        with_location = self.client.get(
+            f"/api/customer/foods/{self.food.id}/related"
+            "?latitude=28.600000&longitude=77.200000"
+        )
+        self.assertEqual(with_location.status_code, 200)
+        self.assertNotIn(
+            outside_food.id,
+            [item["id"] for item in with_location.json()["foods"]],
+        )
+
+        without_location = self.client.get(
+            f"/api/customer/foods/{self.food.id}/related"
+        )
+        self.assertEqual(without_location.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in without_location.json()["foods"]],
+            [same_restaurant_food.id],
+        )
+        self.assertFalse(without_location.json()["has_more"])
+
+    def test_food_detail_reports_stock_and_restaurant_availability(self):
+        self.food.available = False
+        self.food.save(update_fields=["available"])
+        unavailable = self.client.get(f"/api/customer/foods/{self.food.id}")
+        self.assertFalse(unavailable.json()["available"])
+
+        self.food.available = True
+        self.food.stock_quantity = Decimal("0.00")
+        self.food.save(update_fields=["available", "stock_quantity"])
+        out_of_stock = self.client.get(f"/api/customer/foods/{self.food.id}")
+        self.assertFalse(out_of_stock.json()["available"])
+
+        self.food.stock_quantity = Decimal("5.00")
+        self.food.save(update_fields=["stock_quantity"])
+        self.restaurant.accepting_orders = False
+        self.restaurant.save(update_fields=["accepting_orders"])
+        closed = self.client.get(f"/api/customer/foods/{self.food.id}")
+        self.assertTrue(closed.json()["available"])
+        self.assertFalse(closed.json()["restaurantOpen"])
 
     def test_api_errors_use_detail_and_cart_endpoint_is_removed(self):
         unauthorized = self.client.get("/api/customer/orders/history")
@@ -427,6 +590,27 @@ class DeliveryCartAPITests(TestCase):
         self.assertEqual(line.variant_id, "large")
         self.assertEqual(line.addons[0]["id"], "cheese")
         self.assertEqual(self.food.__class__.objects.get(pk=self.food.pk).stock_quantity, 3)
+
+    @override_settings(FIREBASE_AUTH_ENABLED=True)
+    @patch("orders.push_notifications._send_order_notifications")
+    def test_order_status_push_is_idempotent_and_timestamped(self, send_notification):
+        self.login_customer()
+        created = self.client.post(
+            "/api/customer/orders", self.order_payload(), format="json"
+        )
+        self.assertEqual(created.status_code, 201, created.json())
+        order = Order.objects.get(pk=created.json()["orderId"])
+        previous_status_time = order.status_updated_at
+
+        with self.captureOnCommitCallbacks(execute=True):
+            order.status = Order.Status.ACCEPTED
+            order.save(update_fields=["status"])
+            notify_order_status(order.pk, Order.Status.ACCEPTED)
+
+        order.refresh_from_db()
+        self.assertGreater(order.status_updated_at, previous_status_time)
+        self.assertEqual(order.notified_statuses, [Order.Status.ACCEPTED])
+        send_notification.assert_called_once_with(order.pk, Order.Status.ACCEPTED)
 
     def test_order_rejects_unknown_addons_and_overall_stock_excess(self):
         self.login_customer()
