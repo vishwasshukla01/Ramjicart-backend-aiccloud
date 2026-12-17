@@ -10,7 +10,6 @@ urlpatterns = [
     path("auth/logout", legacy_api(views.auth_logout, ["POST"])),
     path("auth/refresh", AuthTokenRefreshView.as_view()),
     path("auth/me", legacy_api(views.auth_me, ["GET"])),
-    path("push/test", legacy_api(views.push_test, ["POST"])),
     path("restaurant/register", legacy_api(views.restaurant_register, ["POST"], "register")),
     path(
         "restaurant/certificate",
@@ -32,7 +31,6 @@ urlpatterns = [
     path("customer/foods/popular", legacy_api(views.popular_foods, ["GET"])),
     path("customer/restaurants", legacy_api(views.customer_restaurants, ["GET"])),
     path("customer/restaurants/<int:restaurant_id>", legacy_api(views.customer_restaurant_detail, ["GET"])),
-    path("customer/foods/<int:food_id>/related", legacy_api(views.customer_food_related, ["GET"])),
     path("customer/foods/<int:food_id>", legacy_api(views.customer_food_detail, ["GET"])),
     path("customer/foods", legacy_api(views.foods, ["GET"])),
     path("customer/checkout/quote", legacy_api(views.checkout_quote, ["POST"])),

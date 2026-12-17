@@ -391,8 +391,6 @@ class Order(models.Model):
     status = models.CharField(
         max_length=24, choices=Status.choices, default=Status.PLACED
     )
-    status_updated_at = models.DateTimeField(default=timezone.now)
-    notified_statuses = models.JSONField(default=list, blank=True)
     item_total = models.DecimalField(max_digits=10, decimal_places=2)
     commission_percentage = models.DecimalField(max_digits=5, decimal_places=2)
     commission_amount = models.DecimalField(max_digits=10, decimal_places=2)
@@ -446,24 +444,6 @@ class Order(models.Model):
                     )
                 }
             )
-
-    def save(self, *args, **kwargs):
-        if self.pk:
-            previous_status = (
-                type(self).objects.filter(pk=self.pk)
-                .values_list("status", flat=True)
-                .first()
-            )
-            self._previous_status = previous_status
-            if previous_status is not None and previous_status != self.status:
-                self.status_updated_at = timezone.now()
-                if kwargs.get("update_fields") is not None:
-                    kwargs["update_fields"] = set(kwargs["update_fields"]) | {
-                        "status_updated_at"
-                    }
-        else:
-            self._previous_status = None
-        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.id} ({self.get_status_display()})"

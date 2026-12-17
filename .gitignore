@@ -7,10 +7,6 @@ media/
 staticfiles/
 .venv/
 venv/
-firebase-service-account*.json
-service-account*.json
-serviceAccountKey.json
-*-firebase-adminsdk-*.json
 
 __pycache__/
 *.pyc

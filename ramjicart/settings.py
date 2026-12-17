@@ -59,15 +59,8 @@ FIREBASE_WEB_CONFIG = {
     "apiKey": os.environ.get("FIREBASE_API_KEY", "").strip(),
     "authDomain": os.environ.get("FIREBASE_AUTH_DOMAIN", "").strip(),
     "projectId": os.environ.get("FIREBASE_PROJECT_ID", "").strip(),
-    "storageBucket": os.environ.get(
-        "FIREBASE_STORAGE_BUCKET", "ramjicart-backend-aiccloud.firebasestorage.app"
-    ).strip(),
-    "messagingSenderId": os.environ.get(
-        "FIREBASE_MESSAGING_SENDER_ID", "221079473829"
-    ).strip(),
     "appId": os.environ.get("FIREBASE_APP_ID", "").strip(),
 }
-FIREBASE_VAPID_KEY = os.environ.get("FIREBASE_VAPID_KEY", "").strip()
 FIREBASE_JS_SDK_VERSION = os.environ.get("FIREBASE_JS_SDK_VERSION", "13.1.0").strip()
 FIREBASE_SERVICE_ACCOUNT_FILE = os.environ.get(
     "FIREBASE_SERVICE_ACCOUNT_FILE",
@@ -86,13 +79,6 @@ if FIREBASE_AUTH_ENABLED:
 DELIVERY_DISPATCH_RADIUS_KM = float(os.environ.get("DELIVERY_DISPATCH_RADIUS_KM", "10"))
 if DELIVERY_DISPATCH_RADIUS_KM <= 0:
     raise ImproperlyConfigured("DELIVERY_DISPATCH_RADIUS_KM must be greater than zero.")
-
-CUSTOMER_DISCOVERY_RADIUS_KM = float(os.environ.get("CUSTOMER_DISCOVERY_RADIUS_KM", "8"))
-if CUSTOMER_DISCOVERY_RADIUS_KM <= 0:
-    raise ImproperlyConfigured("CUSTOMER_DISCOVERY_RADIUS_KM must be greater than zero.")
-MAX_FOOD_IMAGES = int(os.environ.get("MAX_FOOD_IMAGES", "5"))
-if MAX_FOOD_IMAGES < 1:
-    raise ImproperlyConfigured("MAX_FOOD_IMAGES must be at least one.")
 
 CASHFREE_ENABLED = env_bool("CASHFREE_ENABLED")
 CASHFREE_APP_ID = os.environ.get("CASHFREE_APP_ID", "").strip()

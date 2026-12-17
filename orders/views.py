@@ -34,11 +34,9 @@ from django.views.decorators.http import require_GET, require_http_methods, requ
 import qrcode
 
 from .image_utils import compress_upload
-from .firebase_service import firebase_admin_app
 from .models import Category, DailyOrderSequence, Food, FoodImage, Order, OrderItem, PricingSettings, Restaurant
 from .models import AccountProfile
 from .pricing import money, quote_order
-from .push_notifications import send_test_notification
 
 
 MAX_ORDER_ITEM_QUANTITY = 99
@@ -56,7 +54,7 @@ def customer_restaurant_detail(request, restaurant_id):
         "rating": float(restaurant.rating) if restaurant.rating is not None else 4.2,
         "deliveryTime": restaurant.delivery_time or "30–45 min",
         "acceptingOrders": restaurant.accepting_orders,
-        "logo": _restaurant_logo_url(restaurant, request),
+        "logo": _restaurant_logo_url(restaurant),
     })
 def _account_profile(request):
     if not request.user.is_authenticated:
@@ -144,7 +142,6 @@ def public_client_config(_request):
                 if settings.FIREBASE_AUTH_ENABLED
                 else None
             ),
-            "firebaseVapidKey": settings.FIREBASE_VAPID_KEY,
             "deliveryDispatchRadiusKm": settings.DELIVERY_DISPATCH_RADIUS_KM,
             "cashfreeEnabled": settings.CASHFREE_ENABLED,
             "cashfreeMode": settings.CASHFREE_ENVIRONMENT,
@@ -233,12 +230,26 @@ def _firebase_identity(data, require_verified):
     if not settings.FIREBASE_SERVICE_ACCOUNT_FILE and not settings.FIREBASE_SERVICE_ACCOUNT_JSON:
         return None, _error("Firebase server credentials are not configured.", 503)
     try:
+        import firebase_admin
         from firebase_admin import auth as firebase_auth
+        from firebase_admin import credentials
+
+        try:
+            firebase_app = firebase_admin.get_app()
+        except ValueError:
+            if settings.FIREBASE_SERVICE_ACCOUNT_JSON:
+                credential_data = json.loads(settings.FIREBASE_SERVICE_ACCOUNT_JSON)
+                firebase_credential = credentials.Certificate(credential_data)
+            else:
+                firebase_credential = credentials.Certificate(
+                    settings.FIREBASE_SERVICE_ACCOUNT_FILE
+                )
+            firebase_app = firebase_admin.initialize_app(firebase_credential)
 
         claims = firebase_auth.verify_id_token(
             token,
             check_revoked=True,
-            app=firebase_admin_app(),
+            app=firebase_app,
         )
     except ImportError:
         logger.error("Firebase Admin SDK is not installed.")
@@ -257,19 +268,9 @@ def _firebase_identity(data, require_verified):
 
 def _food_image_url(food, request=None):
     image_url = food.image_file.url if food.image_file else food.image
-    if image_url and request is not None and not image_url.startswith(
-        ("http://", "https://", "data:", "blob:")
-    ):
+    if image_url and request is not None and food.image_file:
         return request.build_absolute_uri(image_url)
     return image_url or ""
-
-
-def _absolute_media_url(value, request=None):
-    if value and request is not None and not value.startswith(
-        ("http://", "https://", "data:", "blob:")
-    ):
-        return request.build_absolute_uri(value)
-    return value
 
 
 def _food_images_payload(food, request=None):
@@ -284,24 +285,17 @@ def _food_images_payload(food, request=None):
             }
             for image in images
         ]
-        legacy_image_url = _absolute_media_url(food.image, request)
-        if legacy_image_url and all(
-            image["url"] != legacy_image_url for image in payload
-        ):
-            payload.append({"id": "legacy", "url": legacy_image_url})
+        if food.image and all(image["url"] != food.image for image in payload):
+            payload.append({"id": "legacy", "url": food.image})
         return payload
     image_url = _food_image_url(food, request)
     return [{"id": "legacy", "url": image_url}] if image_url else []
 
 
 def _discovery_context(request):
-    return _discovery_context_from_query(request.GET)
-
-
-def _discovery_context_from_query(query):
-    latitude, longitude = _coordinates_from_data(query)
-    city = query.get("city", "").strip()
-    pincode = query.get("pincode", "").strip()
+    latitude, longitude = _coordinates_from_data(request.GET)
+    city = request.GET.get("city", "").strip()
+    pincode = request.GET.get("pincode", "").strip()
     if pincode and (not pincode.isdigit() or len(pincode) != 6):
         raise ValueError("Enter a valid 6-digit pincode.")
     if len(city) > 100:
@@ -760,8 +754,8 @@ def restaurant_certificate_download(request):
     pdf.rect(left + 9, bottom + 9, frame_width - 18, frame_height - 18, stroke=1, fill=0)
 
     static_dir = settings.BASE_DIR / "static" / "admin-assets"
-    logo_path = static_dir / "ramjicart-logo.png"
-    photo_path = static_dir / "vishal-shukla-ceo-ramjicart.png"
+    logo_path = static_dir / "logo (2).png"
+    photo_path = static_dir / "headshot_with_R_logo_icon.png"
     signature_path = static_dir / "WhatsApp_Image_2026-10-21_at_9.07.20_PM-removebg-preview.png"
 
     brand_x = page_width / 2 - 91
@@ -1004,29 +998,6 @@ def auth_me(request):
             "approved": profile.approved,
         }
     )
-
-
-@csrf_protect
-@require_POST
-def push_test(request):
-    if not request.user.is_authenticated:
-        return _error("Please log in first.", 401)
-    profile = _account_profile(request)
-    if profile is None or profile.role not in {
-        AccountProfile.Role.CUSTOMER,
-        AccountProfile.Role.RESTAURANT,
-    }:
-        return _error("Notifications are not available for this account.", 403)
-    if profile.role == AccountProfile.Role.RESTAURANT and not _profile_is_approved(profile):
-        return _error("Your restaurant account is not approved.", 403)
-    try:
-        sent = send_test_notification(request.user, profile.role)
-    except Exception:
-        logger.exception("Test push notification failed for user %s", request.user.pk)
-        return _error("Test notification could not be sent. Check server configuration.", 503)
-    if not sent:
-        return _error("No registered notification devices were found.", 404)
-    return JsonResponse({"message": "Test notification sent.", "sent": sent})
 
 
 @require_GET
@@ -1279,7 +1250,7 @@ def customer_restaurants(request):
                         if restaurant.id in distances
                         else None
                     ),
-                    "logo": _restaurant_logo_url(restaurant, request),
+                    "logo": _restaurant_logo_url(restaurant),
                     "categories": sorted(
                         {
                             food.category.name
@@ -1416,9 +1387,6 @@ def customer_food_detail(request, food_id):
         Food.objects.select_related("restaurant", "category").prefetch_related("images"),
         id=food_id,
     )
-    available = food.available and (
-        food.stock_quantity is None or food.stock_quantity > 0
-    ) and food.restaurant.approved
     return JsonResponse({
         "id": food.id,
         "name": food.name,
@@ -1431,114 +1399,10 @@ def customer_food_detail(request, food_id):
         "quantityUnit": food.quantity_unit,
         "category": food.category.name if food.category else "",
         "categoryId": food.category_id,
-        "available": available,
+        "available": food.available,
         "restaurantId": food.restaurant_id,
         "restaurantName": food.restaurant.name,
         "restaurantOpen": food.restaurant.accepts_orders_now(),
-    })
-
-
-@require_GET
-def customer_food_related(request, food_id):
-    food = get_object_or_404(
-        Food.objects.select_related("restaurant", "category").prefetch_related("images"),
-        id=food_id,
-    )
-    try:
-        offset = int(request.GET.get("offset", "0"))
-        limit = int(request.GET.get("limit", "12"))
-    except (TypeError, ValueError):
-        return _error("offset and limit must be whole numbers.")
-    if offset < 0 or limit < 1 or limit > 48:
-        return _error("Choose an offset of 0 or more and a limit between 1 and 48.")
-
-    location_query = request.GET.copy()
-    if "latitude" not in location_query and location_query.get("lat"):
-        location_query["latitude"] = location_query["lat"]
-    if "longitude" not in location_query and location_query.get("lng"):
-        location_query["longitude"] = location_query["lng"]
-    try:
-        location = _discovery_context_from_query(location_query)
-    except ValueError as error:
-        return _error(str(error))
-
-    available_foods = Food.objects.filter(
-        available=True,
-        restaurant__approved=True,
-    ).filter(
-        Q(stock_quantity__isnull=True) | Q(stock_quantity__gt=0)
-    ).select_related("restaurant", "category").prefetch_related("images")
-
-    same_restaurant = list(
-        available_foods.filter(restaurant_id=food.restaurant_id)
-        .exclude(id=food.id)
-    )
-    same_restaurant.sort(key=lambda item: (item.name.casefold(), item.id))
-    related = [(item, "restaurant", {}) for item in same_restaurant]
-
-    if location is not None and food.category_id is not None:
-        nearby_restaurants, distances = _nearby_restaurants(request, location)
-        nearby_ids = [
-            restaurant.id
-            for restaurant in nearby_restaurants
-            if restaurant.id != food.restaurant_id
-        ]
-        nearby_foods = list(
-            available_foods.filter(
-                category_id=food.category_id,
-                restaurant_id__in=nearby_ids,
-            ).exclude(id=food.id)
-        )
-        nearby_foods.sort(key=lambda item: (
-            distances.get(item.restaurant_id, float("inf")),
-            item.restaurant.name.casefold(),
-            item.name.casefold(),
-            item.id,
-        ))
-        related_ids = {entry[0].id for entry in related}
-        for item in nearby_foods:
-            if item.id not in related_ids:
-                related.append((item, "nearby", distances))
-                related_ids.add(item.id)
-
-    page = related[offset:offset + limit]
-    foods = []
-    for related_food, related_type, distances in page:
-        restaurant = related_food.restaurant
-        distance = distances.get(restaurant.id)
-        foods.append({
-            "id": related_food.id,
-            "name": related_food.name,
-            "description": related_food.description,
-            "image": _food_image_url(related_food, request),
-            "images": _food_images_payload(related_food, request),
-            "price": float(related_food.price),
-            "variants": _grocery_options(related_food),
-            "addons": related_food.addons or [],
-            "quantityUnit": related_food.quantity_unit,
-            "restaurantId": related_food.restaurant_id,
-            "restaurantName": restaurant.name,
-            "categoryId": related_food.category_id,
-            "category": related_food.category.name if related_food.category else "",
-            "available": True,
-            "restaurantOpen": restaurant.accepts_orders_now(),
-            "restaurantAcceptingOrders": restaurant.accepts_orders_now(),
-            "restaurantLatitude": (
-                float(restaurant.latitude) if restaurant.latitude is not None else None
-            ),
-            "restaurantLongitude": (
-                float(restaurant.longitude) if restaurant.longitude is not None else None
-            ),
-            "restaurantDistanceKm": round(distance, 2) if distance is not None else None,
-            "distance_km": round(distance, 1) if distance is not None else None,
-            "relatedType": related_type,
-        })
-
-    return JsonResponse({
-        "foods": foods,
-        "offset": offset,
-        "limit": limit,
-        "has_more": offset + len(page) < len(related),
     })
 
 
@@ -1855,7 +1719,6 @@ def create_order(request):
             "customerPhone": customer_phone,
             "confirmationCode": "" if settings.CASHFREE_ENABLED else confirmation_code,
             "status": order.status,
-            "statusUpdatedAt": order.status_updated_at.isoformat(),
             "paymentRequired": settings.CASHFREE_ENABLED,
             "paymentSessionId": payment_session_id,
             "cashfreeMode": settings.CASHFREE_ENVIRONMENT,
@@ -2084,11 +1947,8 @@ def cashfree_webhook(request):
     return JsonResponse({"received": True})
 
 
-def _restaurant_logo_url(restaurant, request=None):
-    logo_url = restaurant.logo.url if restaurant.logo else ""
-    if logo_url and request is not None:
-        return request.build_absolute_uri(logo_url)
-    return logo_url
+def _restaurant_logo_url(restaurant):
+    return restaurant.logo.url if restaurant.logo else ""
 
 
 def _restaurant_for_request(request):
@@ -2125,7 +1985,6 @@ def _restaurant_order_data(order):
         "dailyOrderNumber": order.daily_order_number,
         "date": timezone.localtime(order.created_at).strftime("%d %b %Y, %I:%M %p"),
         "status": display_status,
-        "statusUpdatedAt": order.status_updated_at.isoformat(),
         "rejectionReason": order.rejection_reason,
         "preparingMinutes": order.preparing_minutes,
         "acceptedAt": order.accepted_at.isoformat() if order.accepted_at else None,
@@ -2328,7 +2187,7 @@ def restaurant_profile(request):
             "address": restaurant.address,
             "nearbyLandmark": restaurant.nearby_landmark,
             "market": restaurant.market,
-            "logo": _restaurant_logo_url(restaurant, request),
+            "logo": _restaurant_logo_url(restaurant),
             "approved": restaurant.approved,
             "acceptOrders": restaurant.accepting_orders,
             "openNow": restaurant.accepts_orders_now(),
@@ -2386,7 +2245,7 @@ def restaurant_profile_logo(request):
             restaurant.logo.storage.delete(old_logo_name)
         except Exception:
             logger.exception("Could not delete replaced restaurant logo %s", old_logo_name)
-    return JsonResponse({"logo": _restaurant_logo_url(restaurant, request)})
+    return JsonResponse({"logo": _restaurant_logo_url(restaurant)})
 
 
 @csrf_protect
@@ -3325,7 +3184,6 @@ def _delivery_order_data(order):
         "date": timezone.localtime(order.created_at).strftime("%d %b %Y, %I:%M %p"),
         "statusCode": order.status,
         "status": order.get_status_display(),
-        "statusUpdatedAt": order.status_updated_at.isoformat(),
         "orderType": order.order_type,
         "restaurantPayout": float(order.restaurant_payout),
         "restaurant": {
