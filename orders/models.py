@@ -318,6 +318,50 @@ class PricingSettings(models.Model):
         return settings_row
 
 
+class DeliverySpeedOption(models.Model):
+    class Code(models.TextChoices):
+        FAST = "fast", "Fast"
+        SLOW = "slow", "Slow"
+        FREE_SLOT = "free_slot", "Free Slot"
+
+    code = models.CharField(max_length=16, choices=Code.choices, unique=True)
+    price = models.DecimalField(
+        max_digits=8,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        validators=[MinValueValidator(Decimal("0.00"))],
+    )
+    slot_cutoff = models.TimeField(null=True, blank=True, help_text="Local cutoff for same-day scheduled delivery. Leave blank for flexible timing.")
+    time_text = models.CharField(max_length=80, blank=True)
+    is_enabled = models.BooleanField(default=False)
+    free_above_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("0.00"))],
+    )
+
+    class Meta:
+        ordering = ["code"]
+
+    def clean(self):
+        errors = {}
+        if self.is_enabled and not self.time_text.strip():
+            errors["time_text"] = "Enter the customer-facing delivery time."
+        if self.code == self.Code.FAST and self.is_enabled and self.price <= 0:
+            errors["price"] = "Fast delivery must have a positive price."
+        if self.code != self.Code.SLOW and self.free_above_amount is not None:
+            errors["free_above_amount"] = (
+                "Only Slow delivery can have a free-above amount."
+            )
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return self.get_code_display()
+
+
 class Order(models.Model):
     class OrderType(models.TextChoices):
         PICKUP = "pickup", "Pickup"
@@ -395,6 +439,16 @@ class Order(models.Model):
     commission_percentage = models.DecimalField(max_digits=5, decimal_places=2)
     commission_amount = models.DecimalField(max_digits=10, decimal_places=2)
     delivery_fee = models.DecimalField(max_digits=8, decimal_places=2, default=Decimal("0"))
+    delivery_option = models.CharField(
+        max_length=16,
+        choices=DeliverySpeedOption.Code.choices,
+        blank=True,
+        default="",
+    )
+    checkout_key = models.UUIDField(null=True, editable=False)
+    checkout_hash = models.CharField(max_length=64, blank=True, editable=False)
+    scheduled_date = models.DateField(null=True, blank=True, db_index=True)
+    delivery_time_text = models.CharField(max_length=80, blank=True)
     platform_fee = models.DecimalField(max_digits=8, decimal_places=2, default=Decimal("0"))
     customer_total = models.DecimalField(max_digits=10, decimal_places=2)
     restaurant_payout = models.DecimalField(max_digits=10, decimal_places=2)
@@ -402,6 +456,12 @@ class Order(models.Model):
         max_length=12, choices=SettlementStatus.choices, default=SettlementStatus.UNSETTLED
     )
     settled_at = models.DateTimeField(null=True, blank=True)
+    review_reason = models.CharField(max_length=20, blank=True, choices=[
+        ("no_show", "Customer no-show"), ("delay", "Restaurant delay"),
+        ("cash", "Cash mismatch"), ("resolved", "Resolved"),
+    ])
+    review_note = models.CharField(max_length=500, blank=True)
+    payment_checked_at = models.DateTimeField(null=True, editable=False)
     settlement_reference = models.CharField(max_length=120, blank=True)
     gateway_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0"))
     gateway_payment_status = models.CharField(max_length=24, default="not_required")
@@ -426,10 +486,19 @@ class Order(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["customer", "-created_at"], name="order_customer_recent"),
+            models.Index(fields=["restaurant", "-created_at"], name="order_shop_recent"),
+            models.Index(fields=["delivery_partner", "status", "-created_at"], name="order_driver_status"),
+            models.Index(fields=["status", "created_at"], name="order_status_time"),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=["order_day", "daily_order_number"],
                 name="unique_daily_order_number",
+            ),
+            models.UniqueConstraint(
+                fields=["customer", "checkout_key"], name="customer_checkout_once",
             )
         ]
 

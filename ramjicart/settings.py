@@ -80,6 +80,10 @@ DELIVERY_DISPATCH_RADIUS_KM = float(os.environ.get("DELIVERY_DISPATCH_RADIUS_KM"
 if DELIVERY_DISPATCH_RADIUS_KM <= 0:
     raise ImproperlyConfigured("DELIVERY_DISPATCH_RADIUS_KM must be greater than zero.")
 
+MAX_FOOD_IMAGES = int(os.environ.get("MAX_FOOD_IMAGES", "5"))
+if MAX_FOOD_IMAGES < 1:
+    raise ImproperlyConfigured("MAX_FOOD_IMAGES must be at least one.")
+
 CASHFREE_ENABLED = env_bool("CASHFREE_ENABLED")
 CASHFREE_APP_ID = os.environ.get("CASHFREE_APP_ID", "").strip()
 CASHFREE_SECRET_KEY = os.environ.get("CASHFREE_SECRET_KEY", "").strip()
@@ -93,7 +97,9 @@ if CASHFREE_ENABLED and (not CASHFREE_APP_ID or not CASHFREE_SECRET_KEY):
     raise ImproperlyConfigured("Cashfree requires CASHFREE_APP_ID and CASHFREE_SECRET_KEY.")
 
 INSTALLED_APPS = [
-    "django.contrib.admin",
+    "ramjicart.admin_config.SecureAdminConfig",
+    "django_otp",
+    "django_otp.plugins.otp_totp",
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",
@@ -105,7 +111,7 @@ INSTALLED_APPS = [
     "drf_spectacular",
     "axes",
     "orders.apps.OrdersConfig",
-    "ads.apps.AdsConfig",
+    "notifications.apps.NotificationsConfig",
 ]
 
 MIDDLEWARE = [
@@ -116,6 +122,8 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "django_otp.middleware.OTPMiddleware",
+    "ramjicart.browser.browser_sessions",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "axes.middleware.AxesMiddleware",
@@ -150,8 +158,11 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {
         "login": "5/minute",
         "register": "10/hour",
-        "ads_public": "60/minute",
-        "ads_events": "30/minute",
+        "refresh": "30/minute",
+        "checkout": "20/minute",
+        "cancel": "20/minute",
+        "payment": "60/minute",
+        "handover": "60/minute",
     },
 }
 
@@ -164,7 +175,8 @@ SIMPLE_JWT = {
     "UPDATE_LAST_LOGIN": True,
 }
 
-CORS_ALLOW_CREDENTIALS = False
+CORS_ALLOW_CREDENTIALS = True
+CORS_URLS_REGEX = r"^/api/.*$"
 CORS_ALLOW_HEADERS = [
     "accept",
     "authorization",
@@ -191,6 +203,7 @@ TEMPLATES = [
     }
 ]
 WSGI_APPLICATION = "ramjicart.wsgi.application"
+ASGI_APPLICATION = "ramjicart.asgi.application"
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
@@ -249,3 +262,32 @@ SPECTACULAR_SETTINGS = {
     "VERSION": "1.0.0",
     "SERVE_INCLUDE_SCHEMA": False,
 }
+
+# Optional shared public catalogue cache. Sessions and authentication use their own cache.
+CATALOG_REDIS_URL = os.environ.get("CATALOG_REDIS_URL", "")
+PAYMENT_HOLD_MINUTES = max(1, int(os.environ.get("PAYMENT_HOLD_MINUTES", "15")))
+
+NOTIFICATIONS_PUSH_ENABLED = env_bool("NOTIFICATIONS_PUSH_ENABLED", False)
+FIREBASE_VAPID_PUBLIC_KEY = os.environ.get("FIREBASE_VAPID_PUBLIC_KEY", "").strip()
+if NOTIFICATIONS_PUSH_ENABLED:
+    FIREBASE_WEB_CONFIG["messagingSenderId"] = os.environ.get("FIREBASE_MESSAGING_SENDER_ID", "").strip()
+    if not FIREBASE_VAPID_PUBLIC_KEY or not all(FIREBASE_WEB_CONFIG.values()) or not (
+        FIREBASE_SERVICE_ACCOUNT_JSON or FIREBASE_SERVICE_ACCOUNT_FILE
+    ):
+        raise ImproperlyConfigured("Web push requires Firebase web config, public VAPID key and Admin credentials.")
+
+ADMIN_REQUIRE_OTP = env_bool("ADMIN_REQUIRE_OTP")
+PUBLIC_API_DOCS = env_bool("PUBLIC_API_DOCS", DEBUG)
+OTP_TOTP_ISSUER = "Ramjicart"
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = "Lax"
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+X_FRAME_OPTIONS = "DENY"
+SECURITY_REDIS_URL = os.environ.get("SECURITY_REDIS_URL", "")
+if SECURITY_REDIS_URL:
+    CACHES = {"default": {
+        "BACKEND": "django.core.cache.backends.redis.RedisCache",
+        "LOCATION": SECURITY_REDIS_URL,
+        "KEY_PREFIX": "ramjicart-security",
+    }}

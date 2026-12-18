@@ -114,7 +114,25 @@ def legacy_api(handler, methods, throttle_scope=None, no_auth=False):
 
 
 class AuthTokenRefreshView(TokenRefreshView):
+    throttle_scope = "refresh"
+
     def post(self, request, *args, **kwargs):
+        if getattr(request, "browser_session", False):
+            from ramjicart.browser import REFRESH, browser_tokens
+            from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
+
+            token = request.COOKIES.get(REFRESH)
+            if not token:
+                raise InvalidToken()
+            serializer = self.get_serializer(data={"refresh": token})
+            try:
+                serializer.is_valid(raise_exception=True)
+            except TokenError as error:
+                raise InvalidToken() from error
+            return browser_tokens(request, {
+                "accessToken": serializer.validated_data["access"],
+                "refreshToken": serializer.validated_data["refresh"],
+            })
         response = super().post(request, *args, **kwargs)
         if response.status_code >= 400:
             return response

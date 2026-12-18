@@ -1,0 +1,18 @@
+{% if cards or tasks %}
+<section class="rc-overview">
+{% if cards %}
+<div class="rc-period">
+<a href="?days=1" {% if days == 1 %}aria-current="page"{% endif %}>Today</a>
+<a href="?days=7" {% if days == 7 %}aria-current="page"{% endif %}>7 days</a>
+<a href="?days=30" {% if days == 30 %}aria-current="page"{% endif %}>30 days</a>
+<span>{% if days != 1 %}{{ first|date:"j M" }} &ndash; {% endif %}{{ today|date:"j M Y" }} &middot; IST</span>
+</div>
+<div class="rc-grid">{% for label, value, url in cards %}<a href="{{ url }}">{{ label }}<strong>{{ value }}</strong></a>{% endfor %}</div>
+<h2>Completed orders</h2>
+<p>Based on when the order was created. Bill amounts include fees. These figures do not confirm cash collection or net profit.</p>
+<div class="rc-grid rc-bills">{% for label, value in money %}<div>{{ label }}<strong>{{ value }}</strong></div>{% endfor %}</div>
+{% endif %}
+<h2>Operations &middot; all dates</h2>
+<div class="rc-grid rc-queues">{% for label, value, url in tasks %}<a href="{{ url }}">{{ label }}<strong>{{ value }}</strong></a>{% endfor %}</div>
+</section>
+{% endif %}

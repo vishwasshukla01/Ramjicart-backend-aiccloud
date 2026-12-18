@@ -1,4 +1,5 @@
 import mimetypes
+from django.conf import settings
 import ntpath
 from pathlib import Path
 from urllib.parse import unquote
@@ -8,6 +9,7 @@ from django.core.files.storage import FileSystemStorage
 from django.core.files.storage import default_storage
 from django.contrib import admin
 from django.http import FileResponse, Http404, JsonResponse
+from notifications import api as notification_api
 from django.urls import include, path
 from django.views.decorators.http import require_safe
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
@@ -75,13 +77,18 @@ def uploaded_media(request, path):
     return response
 
 
+def documentation(view):
+    return view if settings.PUBLIC_API_DOCS else admin.site.admin_view(view)
+
+
 urlpatterns = [
+    path("api/notifications", notification_api.inbox),
+    path("api/notifications/device", notification_api.device),
     path("media/<path:path>", uploaded_media, name="uploaded-media"),
     path("admin/", admin.site.urls),
-    path("api/schema/", SpectacularAPIView.as_view(), name="schema"),
-    path("api/docs/", SpectacularSwaggerView.as_view(url_name="schema"), name="api-docs"),
+    path("api/schema/", documentation(SpectacularAPIView.as_view()), name="schema"),
+    path("api/docs/", documentation(SpectacularSwaggerView.as_view(url_name="schema")), name="api-docs"),
     path("api/", include("orders.urls")),
-    path("api/", include("ads.urls")),
     path("api/<path:unmatched>", api_unknown),
     path("", health, name="health"),
 ]

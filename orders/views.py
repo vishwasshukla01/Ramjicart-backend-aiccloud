@@ -21,26 +21,45 @@ from django.core.validators import validate_email
 from django.core.validators import URLValidator
 from django.db import transaction
 from django.db import IntegrityError
-from django.db.models import F, Q, Sum
+from django.db.models import Count, F, Q, Sum
 from django.http import HttpResponse, JsonResponse
 from django.http.multipartparser import MultiPartParser
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework_simplejwt.exceptions import TokenError
+from ramjicart.browser import REFRESH, browser_tokens
 from rest_framework_simplejwt.tokens import RefreshToken
 from django.views.decorators.csrf import csrf_exempt, csrf_protect
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 import qrcode
 
+from .dispatch import (
+    LIVE_LOCATION_MAX_AGE, distance_km as _distance_km,
+    latest_delivery_location as _latest_delivery_location,
+)
+from .inventory import (
+    deduct_locked_stock, fail_pending_payment as _fail_pending_payment,
+    restore_order_stock as _restore_order_stock,
+)
+from .catalog_cache import catalog_cache
 from .image_utils import compress_upload
-from .models import Category, DailyOrderSequence, Food, FoodImage, Order, OrderItem, PricingSettings, Restaurant
+from .models import (
+    Category,
+    DailyOrderSequence,
+    DeliverySpeedOption,
+    Food,
+    FoodImage,
+    Order,
+    OrderItem,
+    PricingSettings,
+    Restaurant,
+)
 from .models import AccountProfile
 from .pricing import money, quote_order
 
 
 MAX_ORDER_ITEM_QUANTITY = 99
-LIVE_LOCATION_MAX_AGE = timedelta(minutes=2)
 logger = logging.getLogger(__name__)
 @require_GET
 def customer_restaurant_detail(request, restaurant_id):
@@ -53,7 +72,7 @@ def customer_restaurant_detail(request, restaurant_id):
         "pincode": restaurant.pincode,
         "rating": float(restaurant.rating) if restaurant.rating is not None else 4.2,
         "deliveryTime": restaurant.delivery_time or "30–45 min",
-        "acceptingOrders": restaurant.accepting_orders,
+        "acceptingOrders": restaurant.accepts_orders_now(),
         "logo": _restaurant_logo_url(restaurant),
     })
 def _account_profile(request):
@@ -109,9 +128,9 @@ def _error(message, status=400):
     return JsonResponse({"detail": str(message)}, status=status)
 
 
-def _token_response(user, profile, **extra):
+def _token_response(request, user, profile, **extra):
     refresh = RefreshToken.for_user(user)
-    return JsonResponse(
+    return browser_tokens(request,
         {
             "accessToken": str(refresh.access_token),
             "refreshToken": str(refresh),
@@ -136,10 +155,11 @@ def public_client_config(_request):
             "googleMapsApiKey": settings.GOOGLE_MAPS_API_KEY,
             "googleMapsMapId": settings.GOOGLE_MAPS_MAP_ID,
             "firebaseEnabled": settings.FIREBASE_AUTH_ENABLED,
+            "pushKey": settings.FIREBASE_VAPID_PUBLIC_KEY if settings.NOTIFICATIONS_PUSH_ENABLED else "",
             "firebaseSdkVersion": settings.FIREBASE_JS_SDK_VERSION,
             "firebase": (
                 settings.FIREBASE_WEB_CONFIG
-                if settings.FIREBASE_AUTH_ENABLED
+                if settings.FIREBASE_AUTH_ENABLED or settings.NOTIFICATIONS_PUSH_ENABLED
                 else None
             ),
             "deliveryDispatchRadiusKm": settings.DELIVERY_DISPATCH_RADIUS_KM,
@@ -193,6 +213,10 @@ def _mark_cashfree_order_paid(order_id, payment_id, amount, currency="INR"):
         return False
     with transaction.atomic():
         order = Order.objects.select_for_update().get(pk=order.pk)
+        if order.gateway_payment_status == "success":
+            if order.status in (Order.Status.CANCELLED, Order.Status.PAYMENT_FAILED):
+                return "refunded" if order.refund_status == "success" else "refund"
+            return "paid"
         if order.status in {Order.Status.PLACED, Order.Status.PAID}:
             return "paid" if order.gateway_payment_status == "success" else False
         if order.status not in {
@@ -208,6 +232,8 @@ def _mark_cashfree_order_paid(order_id, payment_id, amount, currency="INR"):
             Order.Status.PAYMENT_FAILED,
             Order.Status.CANCELLED,
         }
+        if late_payment:
+            order.refund_status = "pending"
         if not late_payment:
             order.status = Order.Status.PLACED
         order.save(
@@ -215,6 +241,7 @@ def _mark_cashfree_order_paid(order_id, payment_id, amount, currency="INR"):
                 "status",
                 "gateway_payment_status",
                 "cashfree_payment_id",
+                "refund_status",
                 "paid_at",
             ]
         )
@@ -418,7 +445,7 @@ def _login_firebase_user(request, identity, expected_role=""):
             "Your account is waiting for administrator approval before login.",
             403,
         )
-    return _token_response(user, profile, message="Login successful.")
+    return _token_response(request, user, profile, message="Login successful.")
 
 
 def _coordinates_from_data(data):
@@ -445,22 +472,6 @@ def _coordinates_from_data(data):
     )
 
 
-def _distance_km(latitude_a, longitude_a, latitude_b, longitude_b):
-    latitude_a, longitude_a, latitude_b, longitude_b = (
-        math.radians(float(value))
-        for value in (latitude_a, longitude_a, latitude_b, longitude_b)
-    )
-    latitude_delta = latitude_b - latitude_a
-    longitude_delta = longitude_b - longitude_a
-    haversine = (
-        math.sin(latitude_delta / 2) ** 2
-        + math.cos(latitude_a)
-        * math.cos(latitude_b)
-        * math.sin(longitude_delta / 2) ** 2
-    )
-    return 6371 * 2 * math.asin(math.sqrt(min(1, haversine)))
-
-
 def _grocery_options(food):
     return food.variants or []
 
@@ -471,7 +482,7 @@ def _order_summary(items):
     )
     restaurant_ids = {item[0].restaurant_id for item in items}
     restaurant = (
-        Restaurant.objects.get(id=next(iter(restaurant_ids)))
+        items[0][0].restaurant
         if len(restaurant_ids) == 1
         else None
     )
@@ -523,7 +534,7 @@ def auth_register(request):
             firebase_uid=firebase_identity["uid"] if firebase_identity else None,
         )
     if firebase_identity and data.get("loginImmediately") is True:
-        response = _token_response(user, profile, message="Registration successful.")
+        response = _token_response(request, user, profile, message="Registration successful.")
         response.status_code = 201
         return response
     return JsonResponse(
@@ -955,7 +966,7 @@ def auth_login(request):
             "Your account is waiting for administrator approval before login.",
             403,
         )
-    return _token_response(user, profile, message="Login successful.")
+    return _token_response(request, user, profile, message="Login successful.")
 
 
 def _account_profile_for_user(user):
@@ -971,10 +982,17 @@ def auth_logout(request):
     if not request.user.is_authenticated:
         return _error("Please log in first.", 401)
     try:
-        token = str(_json_body(request).get("refreshToken", "")).strip()
+        payload = _json_body(request)
+        token = (request.COOKIES.get(REFRESH, "") if getattr(request, "browser_session", False)
+                 else str(payload.get("refreshToken", "")).strip())
         if not token:
             return _error("A refresh token is required.")
-        RefreshToken(token).blacklist()
+        refresh = RefreshToken(token)
+        if str(refresh["user_id"]) != str(request.user.pk):
+            return _error("Session does not match the signed-in account.", 403)
+        refresh.blacklist()
+        from notifications.devices import detach
+        detach(request.user, payload.get("pushToken"))
     except TokenError:
         return _error("Refresh token is invalid or has already been revoked.", 401)
     except ValueError as error:
@@ -1002,12 +1020,16 @@ def auth_me(request):
 
 @require_GET
 def categories(_request):
+    cached = catalog_cache("get")
+    if cached is not None:
+        return JsonResponse(cached, safe=False)
     categories = Category.objects.filter(is_active=True).order_by("sort_order", "name").values("id", "name", "slug", "icon", "color", "is_active", "sort_order")
     data = [
         category
         for category in categories
         if not _is_non_veg_category(category["name"])
     ]
+    catalog_cache("set", data, 60)
     return JsonResponse(data, safe=False)
 
 
@@ -1068,11 +1090,14 @@ def _order_public_number(order):
 
 
 def _accepting_restaurant_ids():
-    return [
-        restaurant.id
-        for restaurant in Restaurant.objects.filter(approved=True, accepting_orders=True)
-        if restaurant.accepts_orders_now()
-    ]
+    # Keep this subquery in sync with Restaurant.accepts_orders_now(), including overnight hours.
+    now = timezone.localtime().time()
+    normal = Q(opens_at__lte=now, closes_at__gt=now)
+    overnight = Q(opens_at__gt=F("closes_at")) & (Q(opens_at__lte=now) | Q(closes_at__gt=now))
+    return Restaurant.objects.filter(approved=True, accepting_orders=True).filter(
+        Q(opening_hours_enabled=False) | Q(opens_at__isnull=True) | Q(closes_at__isnull=True)
+        | Q(opens_at=F("closes_at")) | normal | overnight
+    ).values_list("pk", flat=True)
 
 
 @require_GET
@@ -1414,6 +1439,7 @@ def _order_items(data):
     items = []
     restaurant_id = None
     requested_quantities = {}
+    parsed = []
     for submitted in submitted_items:
         if not isinstance(submitted, dict):
             raise ValueError("Each item must be an object.")
@@ -1430,14 +1456,17 @@ def _order_items(data):
         ):
             raise ValueError("Item quantities must be between 0.05 and 99.")
 
-        food = Food.objects.filter(
-            id=food_id,
-            available=True,
-            restaurant__approved=True,
-            restaurant_id__in=_accepting_restaurant_ids(),
-        ).filter(Q(stock_quantity__isnull=True) | Q(stock_quantity__gt=0)).exclude(
-            category_id__in=_non_veg_category_ids()
-        ).select_related("restaurant", "category").first()
+        parsed.append((food_id, quantity, submitted))
+
+    foods_by_id = (
+        Food.objects.filter(available=True, restaurant_id__in=_accepting_restaurant_ids())
+        .filter(Q(stock_quantity__isnull=True) | Q(stock_quantity__gt=0))
+        .exclude(category_id__in=_non_veg_category_ids())
+        .select_related("restaurant")
+        .in_bulk({food_id for food_id, _, _ in parsed})
+    )
+    for food_id, quantity, submitted in parsed:
+        food = foods_by_id.get(food_id)
         if food is None:
             raise ValidationError("An item is unavailable.")
         if restaurant_id is not None and restaurant_id != food.restaurant_id:
@@ -1492,7 +1521,7 @@ def _order_items(data):
         ) + quantity
 
     for food_id, quantity in requested_quantities.items():
-        food = next(item[0] for item in items if item[0].pk == food_id)
+        food = foods_by_id[food_id]
         if food.stock_quantity is not None and quantity > food.stock_quantity:
             raise ValidationError(f"Only {food.stock_quantity} item(s) are currently in stock.")
 
@@ -1506,7 +1535,32 @@ def _quote_for_items(data, order_type):
     item_total, restaurant = _order_summary(items)
     if restaurant is None:
         raise ValidationError("An order can contain food from only one restaurant.")
-    return items, restaurant, quote_order(restaurant, item_total, order_type)
+    return items, restaurant, quote_order(
+        restaurant,
+        item_total,
+        order_type,
+        data.get("deliveryOption", ""),
+    )
+
+
+def _quote_json_data(value):
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, dict):
+        return {key: _quote_json_data(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_quote_json_data(item) for item in value]
+    return value
+
+
+def _delivery_option_snapshot_data(order):
+    option_names = dict(DeliverySpeedOption.Code.choices)
+    return {
+        "deliveryOption": order.delivery_option,
+        "deliveryOptionName": "Scheduled" if order.delivery_option == "free_slot" and order.delivery_fee else option_names.get(order.delivery_option, ""),
+        "scheduledDate": order.scheduled_date.isoformat() if order.scheduled_date else "",
+        "deliveryTimeText": (f"{order.scheduled_date:%d %b %Y} - " if order.scheduled_date else "") + order.delivery_time_text,
+    }
 
 
 @csrf_protect
@@ -1525,8 +1579,24 @@ def checkout_quote(request):
         return _error("; ".join(error.messages))
     except PricingSettings.DoesNotExist:
         return _error("Marketplace pricing is not configured.", 503)
-    return JsonResponse({key: float(value) if isinstance(value, Decimal) else value
-                         for key, value in quote.items()})
+    return JsonResponse(_quote_json_data(quote))
+
+
+def _checkout_retry(order, fingerprint):
+    if order.checkout_hash != fingerprint:
+        return _error("Checkout details changed. Review the order.", 409)
+    if order.status in (Order.Status.CANCELLED, Order.Status.PAYMENT_FAILED):
+        return JsonResponse({"detail": "This checkout closed. Please place a new order.", "closed": True}, status=409)
+    pending = order.status == Order.Status.PAYMENT_PENDING
+    if pending and not order.cashfree_payment_session_id:
+        return _error("Payment is being initialized. Please retry shortly.", 409)
+    return JsonResponse({
+        "orderId": str(order.pk), "orderNumber": _order_public_number(order),
+        "dailyOrderNumber": order.daily_order_number, "status": order.status,
+        "confirmationCode": "" if pending else order.confirmation_code,
+        "paymentRequired": pending, "cashfreeMode": settings.CASHFREE_ENVIRONMENT,
+        "paymentSessionId": order.cashfree_payment_session_id if pending else "",
+    })
 
 
 @csrf_protect
@@ -1537,6 +1607,12 @@ def create_order(request):
         return role_error
     try:
         data = _json_body(request)
+        key = uuid.UUID(str(data["checkoutKey"])) if "checkoutKey" in data else None
+        fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest() if key else ""
+        if key:
+            previous = Order.objects.filter(customer=request.user, checkout_key=key).first()
+            if previous:
+                return _checkout_retry(previous, fingerprint)
         order_type = data.get("orderType", "")
         items, restaurant, quote = _quote_for_items(data, order_type)
     except ValueError as error:
@@ -1546,9 +1622,13 @@ def create_order(request):
     except PricingSettings.DoesNotExist:
         return _error("Pricing could not be loaded. Please try again.", 503)
 
-    delivery_address = str(data.get("deliveryAddress", "")).strip()
+    if any(data.get(k, quote[k]) != _quote_json_data(quote[k]) for k in
+           ("scheduledDate", "customerTotal", "gatewayAmount")):
+        return _error("Price or slot changed. Refresh checkout and review the total.", 409)
+    is_delivery = order_type == Order.OrderType.DELIVERY
+    delivery_address = str(data.get("deliveryAddress") or "").strip() if is_delivery else ""
     try:
-        delivery_latitude, delivery_longitude = _coordinates_from_data(data)
+        delivery_latitude, delivery_longitude = _coordinates_from_data(data) if is_delivery else (None, None)
     except ValueError as error:
         return _error(str(error))
     profile = _account_profile(request)
@@ -1570,15 +1650,25 @@ def create_order(request):
                 quantity_by_food[food.pk] = quantity_by_food.get(
                     food.pk, Decimal("0")
                 ) + quantity
-            locked_foods = {}
+            # Acquire overlapping carts' locks in the same order.
+            locked_foods = {
+                row.pk: row for row in Food.objects.select_for_update()
+                .filter(pk__in=quantity_by_food, restaurant_id=restaurant.pk).order_by("pk")
+            }
+            if len(locked_foods) != len(quantity_by_food):
+                raise ValidationError("An item is no longer available.")
             for food_id, requested_quantity in quantity_by_food.items():
-                locked_food = Food.objects.select_for_update().get(pk=food_id)
+                locked_food = locked_foods[food_id]
                 if not locked_food.available or locked_food.stock_quantity == 0 or (
                     locked_food.stock_quantity is not None
                     and locked_food.stock_quantity < requested_quantity
                 ):
                     raise ValidationError(f"{locked_food.name} no longer has enough stock.")
-                locked_foods[food_id] = locked_food
+            for original, *_ in items:
+                current = locked_foods[original.pk]
+                if any(getattr(current, field) != getattr(original, field)
+                       for field in ("price", "addons", "variants", "quantity_unit", "category_id")):
+                    raise ValidationError("Product changed. Refresh checkout before placing your order.")
             locked_items = [
                 (locked_foods[food.pk], quantity, variant_name, variant_id, addons, unit_price)
                 for food, quantity, variant_name, variant_id, addons, unit_price in items
@@ -1595,6 +1685,8 @@ def create_order(request):
             sequence.last_number += 1
             sequence.save(update_fields=["last_number"])
             order = Order.objects.create(
+                checkout_key=key, checkout_hash=fingerprint,
+                scheduled_date=date.fromisoformat(quote["scheduledDate"]) if quote["scheduledDate"] else None,
                 order_day=order_day,
                 daily_order_number=sequence.last_number,
                 customer=request.user,
@@ -1618,6 +1710,8 @@ def create_order(request):
                 commission_percentage=quote["commissionPercentage"],
                 commission_amount=quote["commissionAmount"],
                 delivery_fee=quote["deliveryFee"],
+                delivery_option=quote["deliveryOption"],
+                delivery_time_text=quote["deliveryTimeText"],
                 platform_fee=quote["platformFee"],
                 customer_total=quote["customerTotal"],
                 restaurant_payout=quote["restaurantPayout"],
@@ -1648,13 +1742,12 @@ def create_order(request):
                     for food, quantity, variant_name, variant_id, addons, unit_price in locked_items
                 ]
             )
-            for food_id, quantity in quantity_by_food.items():
-                food = locked_foods[food_id]
-                if food.stock_quantity is not None:
-                    food.stock_quantity -= quantity
-                    if food.stock_quantity == 0:
-                        food.available = False
-                    food.save(update_fields=["stock_quantity", "available"])
+            deduct_locked_stock(order, locked_foods, quantity_by_food)
+    except IntegrityError:
+        previous = Order.objects.filter(customer=request.user, checkout_key=key).first() if key else None
+        if previous:
+            return _checkout_retry(previous, fingerprint)
+        raise
     except ValidationError as error:
         return _error(" ".join(error.messages), 409)
 
@@ -1693,18 +1786,12 @@ def create_order(request):
                 },
             )
         except RuntimeError as error:
-            order.gateway_payment_status = "error"
-            order.status = Order.Status.PAYMENT_FAILED
-            order.save(update_fields=["gateway_payment_status", "status"])
-            _restore_order_stock(order)
+            _fail_pending_payment(order.pk, "error")
             return _error(str(error), 502)
         payment_session_id = str(cashfree_order.get("payment_session_id", ""))
         if not payment_session_id:
             logger.error("Cashfree create order response has no payment session ID")
-            order.gateway_payment_status = "error"
-            order.status = Order.Status.PAYMENT_FAILED
-            order.save(update_fields=["gateway_payment_status", "status"])
-            _restore_order_stock(order)
+            _fail_pending_payment(order.pk, "error")
             return _error("Cashfree did not return a payment session. Please try again.", 502)
         order.cashfree_payment_session_id = payment_session_id
         order.save(update_fields=["cashfree_payment_session_id"])
@@ -1722,8 +1809,7 @@ def create_order(request):
             "paymentRequired": settings.CASHFREE_ENABLED,
             "paymentSessionId": payment_session_id,
             "cashfreeMode": settings.CASHFREE_ENVIRONMENT,
-            "quote": {key: float(value) if isinstance(value, Decimal) else value
-                      for key, value in quote.items()},
+            "quote": _quote_json_data(quote),
         },
         status=201,
     )
@@ -1758,12 +1844,13 @@ def order_detail(request, order_id):
             Order.Status.ASSIGNED: "Delivery partner assigned",
             Order.Status.PICKED_UP: "Picked up",
             Order.Status.OUT_FOR_DELIVERY: "Your food is on the way!",
-            Order.Status.COMPLETED: "Order delivered",
+            Order.Status.COMPLETED: "Order collected" if order.order_type == "pickup" else "Order delivered",
             Order.Status.CANCELLED: "Order cancelled",
             Order.Status.PAYMENT_FAILED: "Payment failed",
         }[order.status],
         "orderType": order.order_type,
         "deliveryAddress": order.delivery_address,
+        **_delivery_option_snapshot_data(order),
         "deliveryCoordinates": (
             {
                 "latitude": float(order.delivery_latitude),
@@ -1788,10 +1875,10 @@ def order_detail(request, order_id):
             }
             else ""
         ),
-        "orderTypeText": "Pickup (customer is on the way)" if order.order_type == "pickup" else "Home delivery",
+        "orderTypeText": "Restaurant pickup" if order.order_type == "pickup" else "Home delivery",
         "paymentMethod": "Pay at restaurant" if order.order_type == "pickup" else "Pay on delivery",
         "estimatedArrival": "Pickup" if order.order_type == "pickup" else "To be confirmed",
-        "timeline": _order_timeline(order.status),
+        "timeline": _order_timeline(order.status, order.order_type),
         "restaurant": {
             "id": order.restaurant_id,
             "name": order.restaurant.name,
@@ -1839,9 +1926,13 @@ def cashfree_payment_status(request, order_id):
     if role_error:
         return role_error
     order = get_object_or_404(Order, id=order_id, customer=request.user)
+    return _check_gateway_payment(order)
+
+
+def _check_gateway_payment(order):
     if not settings.CASHFREE_ENABLED:
         return JsonResponse({"enabled": False, "status": order.gateway_payment_status})
-    if order.status in {Order.Status.PLACED, Order.Status.PAID}:
+    if order.gateway_payment_status == "success" and order.status not in (Order.Status.CANCELLED, Order.Status.PAYMENT_FAILED):
         return JsonResponse({"enabled": True, "status": "success", "orderStatus": order.status})
     if not order.cashfree_order_id:
         return _error("Cashfree order was not initialized.", 409)
@@ -1862,6 +1953,8 @@ def cashfree_payment_status(request, order_id):
                     payment.get("payment_amount"),
                     payment.get("payment_currency", "INR"),
                 )
+                if payment_result == "refunded":
+                    return JsonResponse({"enabled": True, "status": "refunded", "orderStatus": order.status})
                 if payment_result == "refund":
                     late_order = Order.objects.get(pk=order.pk)
                     _request_order_refund(late_order)
@@ -1879,16 +1972,14 @@ def cashfree_payment_status(request, order_id):
                         "orderStatus": Order.Status.PLACED,
                     })
         cashfree_status = str(cashfree_order.get("order_status", "pending")).lower()
+        if cashfree_status == "active" and order.status != Order.Status.PAYMENT_PENDING:
+            return JsonResponse({"enabled": True, "status": "failed", "orderStatus": order.status})
         if cashfree_status in {"expired", "terminated"}:
-            with transaction.atomic():
-                failed_order = Order.objects.select_for_update().filter(
-                    pk=order.pk, status=Order.Status.PAYMENT_PENDING
-                ).first()
-                if failed_order:
-                    failed_order.status = Order.Status.PAYMENT_FAILED
-                    failed_order.gateway_payment_status = cashfree_status
-                    failed_order.save(update_fields=["status", "gateway_payment_status"])
-                    _restore_order_stock(failed_order)
+            if not _fail_pending_payment(order.pk, cashfree_status):
+                # A successful webhook may have won the row lock.
+                order.refresh_from_db()
+                return JsonResponse({"enabled": True, "status": order.gateway_payment_status,
+                                     "orderStatus": order.status})
             return JsonResponse({
                 "enabled": True,
                 "status": "failed",
@@ -1985,12 +2076,14 @@ def _restaurant_order_data(order):
         "dailyOrderNumber": order.daily_order_number,
         "date": timezone.localtime(order.created_at).strftime("%d %b %Y, %I:%M %p"),
         "status": display_status,
+        "isToday": timezone.localdate(order.created_at) == timezone.localdate(),
         "rejectionReason": order.rejection_reason,
         "preparingMinutes": order.preparing_minutes,
         "acceptedAt": order.accepted_at.isoformat() if order.accepted_at else None,
         "refundStatus": order.refund_status,
         "orderType": order.order_type,
-        "orderTypeText": "Pickup (customer is on the way)" if order.order_type == "pickup" else "Delivery",
+        "orderTypeText": "Restaurant pickup" if order.order_type == "pickup" else "Delivery",
+        **_delivery_option_snapshot_data(order),
         "customerName": order.customer_name,
         "customerPhone": order.customer_phone,
         "address": order.delivery_address or "Customer will collect at restaurant",
@@ -2037,19 +2130,6 @@ def _restaurant_order_data(order):
     }
 
 
-def _restore_order_stock(order):
-    quantities = (
-        order.items.filter(food__stock_quantity__isnull=False)
-        .values("food_id")
-        .annotate(quantity=Sum("quantity"))
-    )
-    for row in quantities:
-        Food.objects.filter(pk=row["food_id"]).update(
-            stock_quantity=F("stock_quantity") + row["quantity"],
-            available=True,
-        )
-
-
 def _request_order_refund(order):
     if order.gateway_payment_status != "success" or not order.cashfree_order_id:
         order.refund_status = "not_required"
@@ -2060,6 +2140,16 @@ def _request_order_refund(order):
         order.refund_error = "Cashfree is disabled; refund requires manual handling."
         order.save(update_fields=["refund_status", "refund_error"])
         return
+    # Claim the refund before network I/O. A crashed worker can retry after two minutes.
+    now = timezone.now()
+    claimed = Order.objects.filter(pk=order.pk).filter(
+        Q(refund_requested_at__isnull=True) | Q(refund_requested_at__lte=now - timedelta(minutes=2))
+    ).exclude(refund_status__in=["success", "manual_review"]).update(
+        refund_requested_at=now, refund_status="pending"
+    )
+    if not claimed:
+        return
+    order.refresh_from_db()
     refund_id = order.refund_id or f"rc{order.id.hex[:26]}01"
     try:
         create_refund = not bool(order.refund_id)
@@ -2073,7 +2163,7 @@ def _request_order_refund(order):
                 create_refund = True
             else:
                 status = str(result.get("refund_status", "pending")).lower()
-                if status == "failed" and order.refund_attempts < 3:
+                if status == "failed" and order.refund_attempts < 2:
                     order.refund_attempts += 1
                     refund_id = f"rc{order.id.hex[:24]}{order.refund_attempts + 1:02d}"
                     create_refund = True
@@ -2090,7 +2180,7 @@ def _request_order_refund(order):
                     return
         order.refund_id = refund_id
         order.refund_status = "pending"
-        order.save(update_fields=["refund_id", "refund_status"])
+        order.save(update_fields=["refund_id", "refund_status", "refund_attempts"])
         if create_refund:
             result = _cashfree_api(
                 "POST",
@@ -2335,25 +2425,28 @@ def restaurant_dashboard(request):
     if error:
         return error
     orders = Order.objects.filter(restaurant=restaurant)
-    today = timezone.localdate()
-    return JsonResponse(
-        {
-            "totalProducts": restaurant.foods.count(),
-            "totalOrders": orders.count(),
-            "pendingOrders": orders.filter(status=Order.Status.PLACED).count(),
-            "completedOrders": orders.filter(status=Order.Status.COMPLETED).count(),
-            "todaysEarning": float(
-                sum(
-                    orders.filter(
-                        status=Order.Status.COMPLETED,
-                        created_at__date=today,
-                    ).values_list("restaurant_payout", flat=True),
-                    Decimal("0"),
-                )
-            ),
-            "notificationCount": orders.filter(status=Order.Status.PLACED).count(),
-        }
+    start, end = _day_bounds(timezone.localdate())
+    totals = orders.aggregate(
+        total=Count("pk"),
+        pending=Count("pk", filter=Q(status=Order.Status.PLACED)),
+        completed=Count("pk", filter=Q(status=Order.Status.COMPLETED)),
+        earnings=Sum("restaurant_payout", filter=Q(
+            status=Order.Status.COMPLETED, created_at__gte=start, created_at__lt=end
+        ), default=0),
     )
+    return JsonResponse({
+        "totalProducts": restaurant.foods.count(),
+        "totalOrders": totals["total"],
+        "pendingOrders": totals["pending"],
+        "completedOrders": totals["completed"],
+        "todaysEarning": float(totals["earnings"]),
+        "notificationCount": totals["pending"],
+    })
+
+
+def _day_bounds(day):
+    start = timezone.make_aware(datetime.combine(day, datetime.min.time()))
+    return start, start + timedelta(days=1)
 
 
 @require_GET
@@ -2373,11 +2466,11 @@ def restaurant_reports(request):
         return _error("Choose a date range of 367 days or less.")
     orders = Order.objects.filter(
         restaurant=restaurant,
-        created_at__date__gte=start_date,
-        created_at__date__lte=end_date,
+        created_at__gte=_day_bounds(start_date)[0],
+        created_at__lt=_day_bounds(end_date)[1],
     ).exclude(status__in=[Order.Status.PAYMENT_PENDING, Order.Status.PAYMENT_FAILED]).order_by("-created_at")
     completed = orders.filter(status=Order.Status.COMPLETED)
-    totals = completed.aggregate(sales=Sum("item_total"))
+    totals = completed.aggregate(sales=Sum("item_total"), count=Count("pk"))
     rows = [
         {
             "orderNumber": _order_public_number(order),
@@ -2386,7 +2479,7 @@ def restaurant_reports(request):
             "date": timezone.localtime(order.created_at).strftime("%Y-%m-%d %H:%M"),
             "itemSales": float(order.item_total),
         }
-        for order in orders
+        for order in orders.only("id", "daily_order_number", "customer_name", "created_at", "item_total").iterator(chunk_size=500)
     ]
     output_format = request.GET.get("format", "").lower()
     if output_format == "pdf":
@@ -2413,7 +2506,7 @@ def restaurant_reports(request):
             Spacer(1, 8 * mm),
         ]
         summary_table = Table(
-            [["Orders", str(orders.count()), "Completed", str(completed.count()), "Item sales", f"Rs. {float(totals['sales'] or 0):.2f}"]],
+            [["Orders", str(len(rows)), "Completed", str(totals["count"]), "Item sales", f"Rs. {float(totals['sales'] or 0):.2f}"]],
             colWidths=[22 * mm, 18 * mm, 28 * mm, 18 * mm, 25 * mm, 32 * mm],
         )
         summary_table.setStyle(TableStyle([
@@ -2460,8 +2553,8 @@ def restaurant_reports(request):
     return JsonResponse({
         "startDate": start_date.isoformat(),
         "endDate": end_date.isoformat(),
-        "orderCount": orders.count(),
-        "completedOrders": completed.count(),
+        "orderCount": len(rows),
+        "completedOrders": totals["count"],
         "itemSales": float(totals["sales"] or 0),
         "orders": rows,
     })
@@ -2767,13 +2860,14 @@ def restaurant_products(request):
     uploaded_images, upload_error, _replace_cover = _product_uploads(request)
     if upload_error:
         return _error(upload_error)
-    raw_stock = data.get("stockQuantity", "").strip()
+    raw_stock = data.get("stockQuantity")
+    raw_stock = "" if raw_stock is None else str(raw_stock).strip()
     try:
         stock_quantity = Decimal(raw_stock) if raw_stock else None
         if stock_quantity is not None and (not stock_quantity.is_finite() or stock_quantity < 0 or stock_quantity != stock_quantity.quantize(Decimal("0.01"))):
             raise ValueError
     except (TypeError, ValueError, InvalidOperation):
-        return _error("Stock quantity must be a whole number of zero or more.")
+        return _error("Stock must be non-negative with at most two decimal places.")
     try:
         variants = _parse_menu_options(data.get("variants", ""), "Variants")
         addons = _parse_menu_options(data.get("addons", ""), "Add-ons")
@@ -2787,6 +2881,8 @@ def restaurant_products(request):
         return _error("Enter a product name, category, and a description under 2000 characters.")
     if quantity_unit not in {"kg", "piece"}:
         return _error("Choose kg or piece as the quantity unit.")
+    if quantity_unit == "piece" and stock_quantity is not None and stock_quantity != stock_quantity.to_integral_value():
+        return _error("Piece stock must be a whole number.")
     if not price.is_finite() or price <= 0:
         return _error("Product price must be greater than zero.")
     if image and not uploaded_images:
@@ -2826,6 +2922,7 @@ def restaurant_products(request):
             food.save()
             image_error = _apply_food_images(food, uploaded_images, [])
             if image_error:
+                transaction.set_rollback(True)
                 return image_error
     except IntegrityError:
         if client_request_id:
@@ -2893,6 +2990,7 @@ def restaurant_product_detail(request, food_id):
     category = food.category
     if "categoryId" in data:
         category = get_object_or_404(Category, id=data["categoryId"], is_active=True)
+    original_stock = food.stock_quantity
     stock_quantity = food.stock_quantity
     if "stockQuantity" in data:
         try:
@@ -2901,7 +2999,7 @@ def restaurant_product_detail(request, food_id):
             if stock_quantity is not None and (not stock_quantity.is_finite() or stock_quantity < 0 or stock_quantity != stock_quantity.quantize(Decimal("0.01"))):
                 raise ValueError
         except (TypeError, ValueError, InvalidOperation):
-            return _error("Stock quantity must be a whole number of zero or more.")
+            return _error("Stock must be non-negative with at most two decimal places.")
     try:
         variants = _parse_menu_options(data.get("variants", food.variants), "Variants")
         addons = _parse_menu_options(data.get("addons", food.addons), "Add-ons")
@@ -2918,9 +3016,11 @@ def restaurant_product_detail(request, food_id):
         food.image = image
     food.price = price
     food.category = category
-    quantity_unit = str(data.get("quantityUnit", "kg" if category and category.slug in {"groceries", "fruits", "vegetables"} else "piece"))
+    quantity_unit = str(data.get("quantityUnit", food.quantity_unit))
     if quantity_unit not in {"kg", "piece"}:
         return _error("Choose kg or piece as the quantity unit.")
+    if quantity_unit == "piece" and stock_quantity is not None and stock_quantity != stock_quantity.to_integral_value():
+        return _error("Piece stock must be a whole number.")
     food.quantity_unit = quantity_unit
     if "available" in data and not isinstance(data["available"], bool):
         return _error("Availability must be true or false.")
@@ -2938,6 +3038,9 @@ def restaurant_product_detail(request, food_id):
         return _error(" ".join(error.messages))
     replacement_url = image if "image" in data and not uploaded_images else None
     with transaction.atomic():
+        current = get_object_or_404(Food.objects.select_for_update(), pk=food.pk)
+        if current.stock_quantity != original_stock:
+            return _error("Stock changed while editing. Refresh this product.", 409)
         image_error = _apply_food_images(
             food,
             uploaded_images,
@@ -2947,6 +3050,7 @@ def restaurant_product_detail(request, food_id):
             replace_cover=replace_cover,
         )
         if image_error:
+            transaction.set_rollback(True)
             return image_error
         food.save()
     return JsonResponse(_refresh_product_payload(food.id, request))
@@ -3034,9 +3138,17 @@ def restaurant_update_order(request, order_id):
         update_fields.append("rejection_reason")
     if new_status == Order.Status.ACCEPTED:
         update_fields.append("accepted_at")
-    order.save(update_fields=update_fields)
+    with transaction.atomic():
+        locked = Order.objects.select_for_update().get(pk=order.pk)
+        if locked.status != allowed_current:
+            return _error("Order status changed. Refresh and try again.", 409)
+        if new_status == Order.Status.CANCELLED and locked.gateway_payment_status == "success":
+            order.refund_status = "pending"
+            update_fields.append("refund_status")
+        order.save(update_fields=update_fields)
+        if new_status == Order.Status.CANCELLED:
+            _restore_order_stock(order)
     if new_status == Order.Status.CANCELLED:
-        _restore_order_stock(order)
         _request_order_refund(order)
     return JsonResponse(
         {
@@ -3061,7 +3173,7 @@ def restaurant_confirm_pickup(request, order_id):
         code = str(_json_body(request).get("confirmationCode", "")).strip()
     except ValueError as body_error:
         return _error(str(body_error))
-    if len(code) != 4 or not code.isdigit():
+    if len(code) != 4 or not code.isascii() or not code.isdigit():
         return _error("Enter the customer's 4-digit confirmation code.")
     return _confirm_order_with_code(
         order, code, "Pickup", {Order.Status.READY_FOR_PICKUP}
@@ -3139,10 +3251,10 @@ def delivery_dashboard(request):
     if error:
         return error
     orders = Order.objects.filter(delivery_partner=profile)
-    today = timezone.localdate()
-    completed_today = orders.filter(
-        status=Order.Status.COMPLETED, created_at__date=today
-    ).count()
+    start, end = _day_bounds(timezone.localdate())
+    counts = orders.filter(status=Order.Status.COMPLETED).aggregate(
+        total=Count("pk"), today=Count("pk", filter=Q(created_at__gte=start, created_at__lt=end)),
+    )
     recent_completed = (
         orders.filter(status=Order.Status.COMPLETED)
         .select_related("restaurant")
@@ -3151,29 +3263,14 @@ def delivery_dashboard(request):
     )
     return JsonResponse(
         {
-            "todayDeliveries": completed_today,
-            "completedDeliveries": orders.filter(status=Order.Status.COMPLETED).count(),
+            "todayDeliveries": counts["today"],
+            "completedDeliveries": counts["total"],
             "earningsTracked": False,
             "recentCompleted": [
                 _delivery_order_data(order) for order in recent_completed
             ],
         }
     )
-
-
-def _latest_delivery_location(profile):
-    if (
-        profile.latitude is None
-        or profile.longitude is None
-        or profile.location_updated_at is None
-        or profile.location_updated_at < timezone.now() - LIVE_LOCATION_MAX_AGE
-    ):
-        return None
-    return {
-        "latitude": float(profile.latitude),
-        "longitude": float(profile.longitude),
-        "updatedAt": profile.location_updated_at.isoformat(),
-    }
 
 
 def _delivery_order_data(order):
@@ -3186,6 +3283,7 @@ def _delivery_order_data(order):
         "status": order.get_status_display(),
         "orderType": order.order_type,
         "restaurantPayout": float(order.restaurant_payout),
+        **_delivery_option_snapshot_data(order),
         "restaurant": {
             "name": order.restaurant.name,
             "address": order.restaurant.address,
@@ -3255,6 +3353,7 @@ def delivery_available_orders(request):
     )
     offers = []
     eligible_count = 0
+    nearby_counts = {}
     radius_km = settings.DELIVERY_DISPATCH_RADIUS_KM
     for order in orders:
         distance = None
@@ -3271,9 +3370,9 @@ def delivery_available_orders(request):
             )
         eligible = distance is not None and distance <= radius_km
         eligible_count += int(eligible)
-        nearby_partner_count = 0
-        if order.restaurant.latitude is not None and order.restaurant.longitude is not None:
-            nearby_partner_count = sum(
+        if (order.restaurant_id not in nearby_counts and order.restaurant.latitude is not None
+                and order.restaurant.longitude is not None):
+            nearby_counts[order.restaurant_id] = sum(
                 1
                 for partner_latitude, partner_longitude in fresh_partner_locations
                 if _distance_km(
@@ -3283,12 +3382,13 @@ def delivery_available_orders(request):
                     order.restaurant.longitude,
                 ) <= radius_km
             )
+        nearby_partner_count = nearby_counts.get(order.restaurant_id, 0)
         offer = _delivery_order_data(order)
-        if not eligible:
+        if not order.delivery_partner_id:
             offer["customer"] = {
                 "name": "Customer",
                 "phone": "",
-                "address": "Delivery details shown to a partner within range",
+                "address": "Details available after assignment",
                 "latitude": None,
                 "longitude": None,
             }
@@ -3395,11 +3495,12 @@ def delivery_accept_order(request, order_id):
 
 @csrf_protect
 @require_http_methods(["PUT", "POST"])
+@transaction.atomic
 def delivery_update_status(request, order_id):
     profile, error = _delivery_partner_profile(request)
     if error:
         return error
-    order = get_object_or_404(Order, id=order_id, delivery_partner=profile)
+    order = get_object_or_404(Order.objects.select_for_update(), id=order_id, delivery_partner=profile)
     try:
         requested_status = str(_json_body(request).get("status", "")).upper()
     except ValueError as body_error:
@@ -3460,7 +3561,7 @@ def delivery_complete_order(request, order_id):
         code = str(_json_body(request).get("confirmationCode", "")).strip()
     except ValueError as body_error:
         return _error(str(body_error))
-    if len(code) != 4 or not code.isdigit():
+    if len(code) != 4 or not code.isascii() or not code.isdigit():
         return _error("Enter the customer's 4-digit confirmation code.")
     return _confirm_order_with_code(
         order,
@@ -3473,6 +3574,10 @@ def delivery_complete_order(request, order_id):
 def _confirm_order_with_code(order, code, completion_label, allowed_statuses):
     with transaction.atomic():
         locked_order = Order.objects.select_for_update().get(id=order.id)
+        if (locked_order.delivery_partner_id != order.delivery_partner_id
+                or locked_order.restaurant_id != order.restaurant_id
+                or locked_order.order_type != order.order_type):
+            return _error("Order assignment changed. Reload the order.", 409)
         if locked_order.status not in allowed_statuses:
             return _error("Order is not ready for confirmation.", 409)
         if locked_order.confirmation_attempts >= 5:
@@ -3486,7 +3591,10 @@ def _confirm_order_with_code(order, code, completion_label, allowed_statuses):
             return _error("Confirmation code is incorrect.", 400)
         locked_order.status = Order.Status.COMPLETED
         locked_order.save(update_fields=["status"])
-        if locked_order.delivery_partner_id:
+        if locked_order.delivery_partner_id and not Order.objects.filter(
+            delivery_partner_id=locked_order.delivery_partner_id,
+            status__in=[Order.Status.ASSIGNED, Order.Status.PICKED_UP, Order.Status.OUT_FOR_DELIVERY],
+        ).exists():
             AccountProfile.objects.filter(pk=locked_order.delivery_partner_id).update(
                 latitude=None, longitude=None, location_updated_at=None
             )
@@ -3498,7 +3606,7 @@ def _confirm_order_with_code(order, code, completion_label, allowed_statuses):
     )
 
 
-def _order_timeline(status):
+def _order_timeline(status, order_type="delivery"):
     cancelled = status == Order.Status.CANCELLED
     placed = status in {
         Order.Status.PAID,
@@ -3524,12 +3632,13 @@ def _order_timeline(status):
         Order.Status.OUT_FOR_DELIVERY,
     }
     delivered = status == Order.Status.COMPLETED
+    pickup = order_type == "pickup"
     return [
         {
             "status": (
                 "Order cancelled"
                 if cancelled
-                else ("Order placed" if placed else "Payment pending")
+                else ("Payment failed" if status == Order.Status.PAYMENT_FAILED else ("Order placed" if placed else "Payment pending"))
             ),
             "completed": placed or cancelled,
             "active": status in {Order.Status.PAYMENT_PENDING, Order.Status.PLACED},
@@ -3540,12 +3649,12 @@ def _order_timeline(status):
             "active": status in {Order.Status.ACCEPTED, Order.Status.PREPARING},
         },
         {
-            "status": "On the way",
+            "status": "Ready for pickup" if pickup else "On the way",
             "completed": delivered,
-            "active": out_for_delivery,
+            "active": status == Order.Status.READY_FOR_PICKUP if pickup else out_for_delivery,
         },
         {
-            "status": "Delivered",
+            "status": "Collected" if pickup else "Delivered",
             "completed": delivered,
             "active": False,
         },
@@ -3587,6 +3696,7 @@ def customer_order_history(request):
                     "status": order.get_status_display(),
                     "restaurantName": order.restaurant.name,
                     "orderType": order.get_order_type_display(),
+                    **_delivery_option_snapshot_data(order),
                     "total": float(order.customer_total),
                     "items": [
                         {
@@ -3616,7 +3726,9 @@ def cancel_order(request, order_id):
         if order.status != Order.Status.PLACED:
             return _error("Only new orders can be cancelled here.", 409)
         order.status = Order.Status.CANCELLED
-        order.save(update_fields=["status"])
+        if order.gateway_payment_status == "success":
+            order.refund_status = "pending"
+        order.save(update_fields=["status", "refund_status"])
         _restore_order_stock(order)
     _request_order_refund(order)
     order.refresh_from_db()

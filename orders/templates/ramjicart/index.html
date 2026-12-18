@@ -1,0 +1,29 @@
+{% extends "admin/index.html" %}
+{% load business_overview %}
+{% block extrastyle %}{{ block.super }}
+<style>
+.dashboard #content { max-width: 1440px; width: auto; }
+.dashboard #content-main { width: 100%; }
+.rc-overview { margin: 0 0 28px; }
+.rc-overview h2 { font-size: 17px; font-weight: 600; margin: 24px 0 10px; }
+.rc-period { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:12px; }
+.rc-period a { padding:10px 14px; border-radius:12px; background:var(--darkened-bg); }
+.rc-period a[aria-current] { background:#482e62; color:white; }
+.rc-period span { margin-left:auto; }
+.rc-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(145px,100%),1fr)); gap:10px; }
+.rc-grid > * { border:1px solid var(--hairline-color); border-radius:14px; padding:14px; overflow-wrap:anywhere; }
+.rc-grid a:hover { border-color:#da6129; }
+.rc-grid strong { display:block; font-size:21px; font-variant-numeric:tabular-nums; margin-top:6px; }
+@media (min-width: 768px) { .rc-grid.rc-bills { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+.rc-bills { background:#211c35; border-radius:16px; color:#fff; padding:8px; }
+.rc-bills > * { border:0; }
+.rc-bills strong { color:#ffb489; }
+.rc-overview p { color:var(--body-quiet-color); font-size:13px; }
+.rc-queues a { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.rc-queues strong { margin:0; font-size:17px; }
+</style>
+{% endblock %}
+{% block content %}
+{% business_overview %}
+{{ block.super }}
+{% endblock %}

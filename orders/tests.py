@@ -24,12 +24,99 @@ from PIL import Image
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import AccountProfile, Category, Food, FoodImage, Order, OrderItem, PricingSettings, Restaurant
+from .models import (
+    AccountProfile,
+    Category,
+    DeliverySpeedOption,
+    Food,
+    FoodImage,
+    Order,
+    OrderItem,
+    PricingSettings,
+    Restaurant,
+)
 from ramjicart.urls import uploaded_media
 
 
 class DeliveryCartAPITests(TestCase):
+    @override_settings(CASHFREE_ENABLED=False)
+    def test_menu_to_pickup_and_delivery(self):
+        def partner(role):
+            user = get_user_model().objects.create_user(username=role, email=f"{role}@example.test")
+            AccountProfile.objects.create(user=user, role=role, approved=True)
+            client = APIClient()
+            client.credentials(HTTP_AUTHORIZATION=f"Bearer {RefreshToken.for_user(user).access_token}")
+            return user, client
+
+        owner, shop = partner(AccountProfile.Role.RESTAURANT)
+        _, driver = partner(AccountProfile.Role.DELIVERY_PARTNER)
+        self.restaurant.owner = owner
+        self.restaurant.latitude = Decimal("26.800000")
+        self.restaurant.longitude = Decimal("82.730000")
+        self.restaurant.save()
+        self.login_customer()
+
+        def call(client, method, url, payload=None, expected=200, fmt="json"):
+            result = getattr(client, method)("/api/" + url, payload, format=fmt)
+            self.assertEqual(result.status_code, expected, (url, result.content[:300]))
+            return result.json()
+
+        product = dict(productName="Paneer roll", productCategory=self.category.name,
+                       productPrice="80.00", quantityUnit="piece", stockQuantity="4",
+                       clientRequestId="menu-test-1", variants="Regular:80", addons="Dip:5")
+        created = call(shop, "post", "restaurant/products", product, 201, "multipart")
+        replay = call(shop, "post", "restaurant/products", product, 200, "multipart")
+        self.assertEqual(replay["id"], created["id"])
+        product_url = f"restaurant/products/{created['id']}"
+        call(shop, "put", product_url, {"stockQuantity":"2.5"}, 400)
+        call(shop, "put", product_url, {"quantityUnit":"kg"})
+        toggled = call(shop, "put", product_url, {"available":False})
+        self.assertEqual(toggled["quantityUnit"], "kg")
+        call(shop, "put", product_url, {"quantityUnit":"piece", "available":True})
+        food = Food.objects.get(pk=created["id"])
+        call(driver, "post", "delivery/location", {"latitude":26.80, "longitude":82.73})
+        for kind in ("pickup", "delivery"):
+            payload = {"orderType":kind, "items":[{"foodId":food.pk, "quantity":1,
+                "variantId":created["variants"][0]["id"], "addonIds":[created["addons"][0]["id"]]}]}
+            if kind == "delivery":
+                payload.update(deliveryAddress="Market Road", deliveryOption=DeliverySpeedOption.Code.FAST)
+            else:
+                payload.update(deliveryAddress="Previous address", latitude="26.80", longitude="82.73")
+            quote = call(self.client, "post", "customer/checkout/quote", payload)
+            self.assertEqual(quote["itemTotal"], 85)
+            self.assertEqual(quote["deliveryFee"], 20 if kind == "delivery" else 0)
+            result = call(self.client, "post", "customer/orders", payload, 201)
+            self.assertEqual(result["quote"], quote)
+            order_id = result["orderId"]
+            if kind == "pickup":
+                self.assertEqual(Order.objects.get(pk=order_id).delivery_address, "")
+            path = "restaurant/orders/" + order_id
+            trip = "delivery/orders/" + order_id
+            code = {"confirmationCode":result["confirmationCode"]}
+            for status in ("confirmed", "preparing", "ready"):
+                call(shop, "put", path, {"status":status})
+            offers = call(driver, "get", "delivery/orders/available")["orders"]
+            self.assertEqual([o["id"] for o in offers], [order_id] if kind == "delivery" else [])
+            if kind == "pickup":
+                call(driver, "put", trip + "/accept", {}, 400)
+                call(shop, "post", path + "/confirm-pickup", code)
+            else:
+                call(shop, "post", path + "/confirm-pickup", code, 400)
+                call(driver, "put", trip + "/accept", {})
+                for status in ("PICKED_UP", "ON_THE_WAY"):
+                    call(driver, "put", trip + "/status", {"status":status})
+                call(driver, "post", trip + "/complete", code)
+            self.assertEqual(Order.objects.get(pk=order_id).status, Order.Status.COMPLETED)
+            detail = call(self.client, "get", "customer/orders/" + order_id)
+            self.assertEqual(detail["timeline"][-1]["status"], "Collected" if kind == "pickup" else "Delivered")
+            self.assertTrue(call(shop, "get", "restaurant/orders")["orders"][0]["isToday"])
+        food.refresh_from_db()
+        self.assertEqual(food.stock_quantity, 2)
+
     def setUp(self):
+        # DRF throttle counters live outside the test database.
+        from django.core.cache import cache
+        cache.delete("throttle_login_127.0.0.1")
         user_model = get_user_model()
         self.customer = user_model.objects.create_user(
             username="customer@example.test",
@@ -71,6 +158,31 @@ class DeliveryCartAPITests(TestCase):
             pickup_platform_fee=Decimal("10.00"),
             minimum_commission=Decimal("1.00"),
         )
+        DeliverySpeedOption.objects.update_or_create(
+            code=DeliverySpeedOption.Code.FAST,
+            defaults={
+                "price": Decimal("20.00"),
+                "time_text": "30-45 minutes",
+                "is_enabled": True,
+            },
+        )
+        DeliverySpeedOption.objects.update_or_create(
+            code=DeliverySpeedOption.Code.SLOW,
+            defaults={
+                "price": Decimal("10.00"),
+                "time_text": "45-60 minutes",
+                "is_enabled": True,
+                "free_above_amount": Decimal("240.00"),
+            },
+        )
+        DeliverySpeedOption.objects.update_or_create(
+            code=DeliverySpeedOption.Code.FREE_SLOT,
+            defaults={
+                "price": Decimal("0.00"),
+                "time_text": "2pm-4pm",
+                "is_enabled": True,
+            },
+        )
         self.client = APIClient()
 
     def login_customer(self):
@@ -91,6 +203,7 @@ class DeliveryCartAPITests(TestCase):
     def order_payload(self, **overrides):
         payload = {
             "orderType": "delivery",
+            "deliveryOption": DeliverySpeedOption.Code.FAST,
             "deliveryAddress": "12 Main Road, Delhi",
             "items": [
                 {
@@ -104,6 +217,63 @@ class DeliveryCartAPITests(TestCase):
         }
         payload.update(overrides)
         return payload
+
+    def test_checkout_retry_and_changed_payload(self):
+        self.login_customer()
+        payload = self.order_payload(checkoutKey="13625270-a249-44cf-9f35-cd47a9123710")
+        post = lambda: self.client.post("/api/customer/orders", payload, format="json")
+        first = post()
+        self.assertEqual(first.status_code, 201, first.content)
+        self.assertEqual(post().json()["orderId"], first.json()["orderId"])
+        payload["deliveryAddress"] = "Other address"
+        self.assertEqual(post().status_code, 409)
+        self.food.refresh_from_db()
+        self.assertEqual(self.food.stock_quantity, 3)
+
+    def test_scheduled_fee_cutoff_and_stale_date(self):
+        from datetime import time, timedelta
+        self.login_customer()
+        DeliverySpeedOption.objects.filter(code="free_slot").update(price=5, slot_cutoff=time.min)
+        payload = self.order_payload(deliveryOption="free_slot", scheduledDate="2000-01-01")
+        self.assertEqual(self.client.post("/api/customer/orders", payload, format="json").status_code, 409)
+        tomorrow = timezone.localdate() + timedelta(days=1)
+        payload["scheduledDate"] = tomorrow.isoformat()
+        response = self.client.post("/api/customer/orders", payload, format="json")
+        order = Order.objects.get(pk=response.json()["orderId"])
+        self.assertEqual((order.scheduled_date, order.delivery_fee), (tomorrow, 5))
+
+    def test_pending_payment_releases_once_and_late_success_requires_refund(self):
+        from datetime import timedelta
+        from .views import _mark_cashfree_order_paid
+        self.login_customer()
+        with self.settings(CASHFREE_ENABLED=True, PAYMENT_HOLD_MINUTES=15), patch(
+            "orders.views._cashfree_api", return_value={"payment_session_id": "local", "order_status": "ACTIVE"}
+        ):
+            response = self.client.post("/api/customer/orders", self.order_payload(), format="json")
+            pk = response.json()["orderId"]
+            Order.objects.filter(pk=pk).update(created_at=timezone.now()-timedelta(minutes=16))
+            for _ in range(2):
+                call_command("process_restaurant_orders", stdout=StringIO())
+            self.food.refresh_from_db()
+            self.assertEqual(self.food.stock_quantity, 5)
+            order = Order.objects.get(pk=pk)
+            self.assertEqual(order.status, Order.Status.PAYMENT_FAILED)
+            self.assertEqual(_mark_cashfree_order_paid(pk, "late", order.gateway_amount), "refund")
+            order.refresh_from_db()
+            self.assertEqual(order.refund_status, "pending")
+
+    @override_settings(CATALOG_REDIS_URL="redis://localhost")
+    def test_category_cache_and_invalidation(self):
+        from django.core.cache.backends.locmem import LocMemCache
+        from .views import categories
+        request = RequestFactory().get("/")
+        with patch("orders.catalog_cache._cache", return_value=LocMemCache("catalog_test", {})):
+            first = categories(request)
+            with self.assertNumQueries(0):
+                self.assertEqual(first.content, categories(request).content)
+            with self.captureOnCommitCallbacks(execute=True):
+                Category.objects.create(name="Fresh test category")
+            self.assertContains(categories(request), "Fresh test category")
 
     def test_auth_login_me_logout_and_refresh_revocation(self):
         tokens = self.login_customer()
@@ -427,6 +597,148 @@ class DeliveryCartAPITests(TestCase):
         self.assertEqual(line.variant_id, "large")
         self.assertEqual(line.addons[0]["id"], "cheese")
         self.assertEqual(self.food.__class__.objects.get(pk=self.food.pk).stock_quantity, 3)
+
+    def test_slow_delivery_is_free_below_at_and_above_threshold(self):
+        self.login_customer()
+        cases = ((1, 120.0, 10.0, 120.0), (2, 240.0, 0.0, 0.0), (3, 360.0, 0.0, 0.0))
+
+        for quantity, subtotal, expected_fee, amount_until_free in cases:
+            with self.subTest(quantity=quantity):
+                payload = self.order_payload(
+                    deliveryOption=DeliverySpeedOption.Code.SLOW,
+                    deliveryFee=0,
+                    items=[
+                        {
+                            "foodId": self.food.id,
+                            "variantId": "large",
+                            "quantity": quantity,
+                        }
+                    ],
+                )
+                response = self.client.post(
+                    "/api/customer/checkout/quote", payload, format="json"
+                )
+                self.assertEqual(response.status_code, 200, response.json())
+                quote = response.json()
+                self.assertEqual(quote["itemTotal"], subtotal)
+                self.assertEqual(quote["deliveryFee"], expected_fee)
+                slow_option = next(
+                    option
+                    for option in quote["deliveryOptions"]
+                    if option["code"] == DeliverySpeedOption.Code.SLOW
+                )
+                self.assertEqual(
+                    slow_option["amountUntilFree"], amount_until_free
+                )
+                self.assertEqual(slow_option["isFree"], expected_fee == 0)
+
+    def test_slow_delivery_with_blank_threshold_never_becomes_free(self):
+        self.login_customer()
+        slow = DeliverySpeedOption.objects.get(
+            code=DeliverySpeedOption.Code.SLOW
+        )
+        slow.free_above_amount = None
+        slow.save(update_fields=["free_above_amount"])
+        payload = self.order_payload(
+            deliveryOption=DeliverySpeedOption.Code.SLOW,
+            items=[
+                {
+                    "foodId": self.food.id,
+                    "variantId": "large",
+                    "quantity": 3,
+                }
+            ],
+        )
+
+        response = self.client.post(
+            "/api/customer/checkout/quote", payload, format="json"
+        )
+
+        self.assertEqual(response.status_code, 200, response.json())
+        self.assertEqual(response.json()["deliveryFee"], 10.0)
+
+    def test_free_slot_order_saves_zero_price_and_time_text(self):
+        self.login_customer()
+        payload = self.order_payload(
+            deliveryOption=DeliverySpeedOption.Code.FREE_SLOT,
+            deliveryFee=999,
+        )
+
+        response = self.client.post(
+            "/api/customer/orders", payload, format="json"
+        )
+
+        self.assertEqual(response.status_code, 201, response.json())
+        order = Order.objects.get(pk=response.json()["orderId"])
+        self.assertEqual(order.delivery_fee, Decimal("0.00"))
+        self.assertEqual(
+            order.delivery_option, DeliverySpeedOption.Code.FREE_SLOT
+        )
+        self.assertEqual(order.delivery_time_text, "2pm-4pm")
+
+    def test_pickup_does_not_require_or_charge_a_delivery_option(self):
+        self.login_customer()
+        payload = self.order_payload(orderType=Order.OrderType.PICKUP)
+        payload.pop("deliveryOption")
+
+        quote = self.client.post(
+            "/api/customer/checkout/quote", payload, format="json"
+        )
+
+        self.assertEqual(quote.status_code, 200, quote.json())
+        self.assertEqual(quote.json()["deliveryFee"], 0.0)
+        self.assertEqual(quote.json()["deliveryOption"], "")
+        created = self.client.post(
+            "/api/customer/orders", payload, format="json"
+        )
+        self.assertEqual(created.status_code, 201, created.json())
+        order = Order.objects.get(pk=created.json()["orderId"])
+        self.assertEqual(order.delivery_fee, Decimal("0.00"))
+        self.assertEqual(order.delivery_option, "")
+
+    def test_delivery_is_unavailable_when_all_options_are_disabled(self):
+        self.login_customer()
+        DeliverySpeedOption.objects.update(is_enabled=False)
+        payload = self.order_payload()
+
+        pickup_quote = self.client.post(
+            "/api/customer/checkout/quote",
+            dict(payload, orderType=Order.OrderType.PICKUP),
+            format="json",
+        )
+        delivery_quote = self.client.post(
+            "/api/customer/checkout/quote", payload, format="json"
+        )
+
+        self.assertEqual(pickup_quote.status_code, 200, pickup_quote.json())
+        self.assertEqual(pickup_quote.json()["deliveryOptions"], [])
+        self.assertEqual(delivery_quote.status_code, 400)
+
+    def test_existing_order_without_delivery_snapshot_still_loads(self):
+        self.login_customer()
+        order = Order.objects.create(
+            customer=self.customer,
+            restaurant=self.restaurant,
+            customer_name="Test Customer",
+            customer_email=self.customer.email,
+            customer_phone="9000000000",
+            delivery_address="12 Main Road, Delhi",
+            order_type=Order.OrderType.DELIVERY,
+            status=Order.Status.COMPLETED,
+            item_total=Decimal("100.00"),
+            commission_percentage=Decimal("5.00"),
+            commission_amount=Decimal("5.00"),
+            delivery_fee=Decimal("20.00"),
+            customer_total=Decimal("130.00"),
+            restaurant_payout=Decimal("95.00"),
+        )
+
+        response = self.client.get(f"/api/customer/orders/{order.pk}")
+
+        self.assertEqual(response.status_code, 200, response.json())
+        self.assertEqual(response.json()["deliveryFee"], 20.0)
+        self.assertEqual(response.json()["deliveryOption"], "")
+        self.assertEqual(response.json()["deliveryTimeText"], "")
 
     def test_order_rejects_unknown_addons_and_overall_stock_excess(self):
         self.login_customer()

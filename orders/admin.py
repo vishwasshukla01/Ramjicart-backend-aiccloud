@@ -1,9 +1,15 @@
+from django import forms
 from django.contrib import admin
+from django.contrib.admin.models import LogEntry
+from django.utils.html import format_html
 
 from .models import (
     AccountProfile,
     Category,
+    DeliverySpeedOption,
     Food,
+    FoodImage,
+    DailyOrderSequence,
     Order,
     OrderItem,
     PricingSettings,
@@ -11,22 +17,77 @@ from .models import (
 )
 
 
+admin.site.site_header = "Ramjicart administration"
+admin.site.site_title = "Ramjicart"
+admin.site.index_title = "Business overview"
+admin.site.index_template = "ramjicart/index.html"
+
+
+class PagedAdmin(admin.ModelAdmin):
+    list_per_page = 40
+    show_full_result_count = False
+
+
+class RecordAdmin(PagedAdmin):
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(LogEntry)
+class ActivityAdmin(RecordAdmin):
+    list_display = ("action_time", "user", "content_type", "object_repr", "action_flag")
+    list_select_related = ("user", "content_type")
+    list_filter = ("action_flag", "action_time", "content_type")
+    search_fields = ("user__username", "object_repr", "object_id")
+    ordering = ("-action_time",)
+
+
+@admin.register(DailyOrderSequence)
+class SequenceAdmin(RecordAdmin):
+    list_display = ("day", "last_number")
+    ordering = ("-day",)
+
+
+@admin.register(OrderItem)
+class ItemAdmin(RecordAdmin):
+    list_display = ("order", "food_name", "variant_name", "quantity", "unit_price", "line_total")
+    list_select_related = ("order",)
+    search_fields = ("order__id", "food_name", "variant_name")
+    ordering = ("-pk",)
+
+
+@admin.register(FoodImage)
+class ImageAdmin(RecordAdmin):
+    list_display = ("food", "position", "image_file", "created_at")
+    list_select_related = ("food", "food__restaurant")
+    search_fields = ("food__name", "food__restaurant__name")
+
+
 @admin.register(AccountProfile)
-class AccountProfileAdmin(admin.ModelAdmin):
-    list_display = ("user", "role", "phone", "approved", "created_at")
+class AccountProfileAdmin(PagedAdmin):
+    list_select_related = ("user",)
+    ordering = ("-created_at",)
+    list_display = ("user", "role", "phone", "approved", "location_updated_at", "created_at")
     list_filter = ("role", "approved")
     search_fields = ("user__email", "user__first_name", "phone")
-    readonly_fields = ("user", "role", "phone", "created_at")
+    readonly_fields = ("user", "role", "phone", "created_at", "latitude", "longitude", "location_updated_at")
 
 
 @admin.register(Restaurant)
-class RestaurantAdmin(admin.ModelAdmin):
+class RestaurantAdmin(PagedAdmin):
+    raw_id_fields = ("owner",)
     list_display = (
         "name",
         "email",
         "registration_number",
         "approved",
-        "certificate_issued_at",
+        "city",
         "accepting_orders",
         "rating",
         "delivery_time",
@@ -38,6 +99,7 @@ class RestaurantAdmin(admin.ModelAdmin):
         "name",
         "email",
         "phone",
+        "registration_number",
         "nearby_landmark",
         "market",
         "city",
@@ -74,13 +136,19 @@ class RestaurantAdmin(admin.ModelAdmin):
                 "fields": (
                     "approved",
                     "accepting_orders",
+                    "opening_hours_enabled",
+                    "opens_at",
+                    "closes_at",
+                    "order_notifications",
+                    "order_sound",
+                    "created_at",
                     "commission_percentage",
                     "max_commission_percentage",
                 )
             },
         ),
     )
-    readonly_fields = ("registration_number", "certificate_issued_at")
+    readonly_fields = ("registration_number", "certificate_issued_at", "created_at")
 
 
 @admin.register(PricingSettings)
@@ -92,19 +160,44 @@ class PricingSettingsAdmin(admin.ModelAdmin):
         "minimum_commission",
         "updated_at",
     )
-    fields = ("delivery_fee", "pickup_platform_fee", "delivery_platform_fee")
+    fields = ("delivery_fee", "pickup_platform_fee", "delivery_platform_fee", "minimum_commission")
 
     def has_add_permission(self, request):
-        return not PricingSettings.objects.exists()
+        return super().has_add_permission(request) and not PricingSettings.objects.exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(DeliverySpeedOption)
+class DeliverySpeedOptionAdmin(admin.ModelAdmin):
+    list_display = ("code", "price", "time_text", "is_enabled")
+    ordering = ("code",)
+    readonly_fields = ("code",)
+
+    def get_fields(self, request, obj=None):
+        fields = ["code", "price", "time_text", "is_enabled"]
+        if obj is None or obj.code == DeliverySpeedOption.Code.SLOW:
+            fields.append("free_above_amount")
+        if obj and obj.code == DeliverySpeedOption.Code.FREE_SLOT:
+            fields.append("slot_cutoff")
+        return fields
+
+    def has_add_permission(self, request):
+        return False
 
     def has_delete_permission(self, request, obj=None):
         return False
 
 
 @admin.register(Food)
-class FoodAdmin(admin.ModelAdmin):
-    list_display = ("name", "restaurant", "category", "price", "available")
-    list_filter = ("available", "restaurant", "category")
+class FoodAdmin(PagedAdmin):
+    list_select_related = ("restaurant", "category")
+    autocomplete_fields = ("restaurant", "category")
+    readonly_fields = ("client_request_id",)
+    ordering = ("-pk",)
+    list_display = ("name", "restaurant", "category", "price", "quantity_unit", "stock_quantity", "available")
+    list_filter = ("available", "quantity_unit", "category")
     search_fields = ("name", "restaurant__name")
 
 
@@ -121,53 +214,86 @@ class OrderItemInline(admin.TabularInline):
     model = OrderItem
     extra = 0
     can_delete = False
-    readonly_fields = ("food", "food_name", "unit_price", "quantity", "line_total")
+    readonly_fields = ("food", "food_name", "variant_name", "variant_id", "addons", "unit_price", "quantity", "line_total")
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("food", "food__restaurant")
+
+
+class OrderOperationsForm(forms.ModelForm):
+    class Meta:
+        model = Order
+        fields = ["settlement_status", "settlement_reference", "review_reason", "review_note"]
+
+    def clean(self):
+        data = super().clean()
+        if data.get("settlement_status") == Order.SettlementStatus.SETTLED:
+            if not data.get("settlement_reference"):
+                self.add_error("settlement_reference", "Enter the receipt or payment reference.")
+            if self.instance.status != Order.Status.COMPLETED:
+                self.add_error("settlement_status", "Only completed orders can be marked settled.")
+        if data.get("review_reason") and not data.get("review_note"):
+            self.add_error("review_note", "Record the reason or resolution.")
+        return data
 
 
 @admin.register(Order)
-class OrderAdmin(admin.ModelAdmin):
+class OrderAdmin(PagedAdmin):
+    form = OrderOperationsForm
+    list_select_related = ("restaurant", "delivery_partner", "delivery_partner__user")
     list_display = (
-        "id",
-        "restaurant",
-        "order_type",
-        "status",
-        "customer_total",
-        "restaurant_payout",
-        "settlement_status",
-        "settled_at",
-        "created_at",
+        "reference", "created_at", "restaurant", "order_type", "status",
+        "delivery_partner", "customer_total", "gateway_payment_status",
+        "refund_status", "settlement_status",
     )
-    list_filter = ("status", "order_type", "settlement_status", "restaurant")
-    search_fields = ("id", "customer_name", "customer_phone")
-    readonly_fields = (
-        "customer",
-        "customer_name",
-        "customer_email",
-        "customer_phone",
-        "delivery_address",
-        "delivery_latitude",
-        "delivery_longitude",
-        "restaurant",
-        "order_type",
-        "status",
-        "item_total",
-        "commission_percentage",
-        "commission_amount",
-        "delivery_fee",
-        "platform_fee",
-        "customer_total",
-        "restaurant_payout",
-        "created_at",
-        "paid_at",
-        "settled_at",
+    list_filter = (
+        "created_at", "status", "order_type", "delivery_option", "scheduled_date", "review_reason",
+        "gateway_payment_status", "refund_status", "settlement_status",
     )
+    search_fields = (
+        "id", "customer_name", "customer_phone", "customer_email",
+        "restaurant__name", "delivery_partner__user__email",
+        "cashfree_order_id", "cashfree_payment_id", "refund_id", "settlement_reference",
+    )
+    search_help_text = "Search by order ID, customer, restaurant, partner email or payment reference."
+    exclude = ("cashfree_payment_session_id", "confirmation_code")
+    readonly_fields = tuple(
+        field.name for field in Order._meta.fields
+        if field.name not in ("review_reason", "review_note", "settlement_status", "settlement_reference",
+                              "cashfree_payment_session_id", "confirmation_code")
+    )
+    fieldsets = (
+        ("Order", {"fields": ("id", "order_day", "daily_order_number", "status", "order_type",
+                              "restaurant", "created_at", "accepted_at", "preparing_minutes",
+                              "reminder_sent_at", "rejection_reason", "confirmation_attempts")}),
+        ("Customer and delivery", {"fields": ("customer", "customer_name", "customer_phone",
+            "customer_email", "delivery_partner", "delivery_address", "delivery_latitude",
+            "delivery_longitude", "delivery_option", "delivery_time_text", "scheduled_date")}),
+        ("Bill and gateway", {"fields": ("item_total", "commission_percentage", "commission_amount",
+            "platform_fee", "delivery_fee", "customer_total", "restaurant_payout", "gateway_amount",
+            "gateway_payment_status", "paid_at", "cashfree_order_id", "cashfree_payment_id")}),
+        ("Refund", {"fields": ("refund_status", "refund_id", "refund_requested_at",
+                               "refund_attempts", "refund_error")}),
+        ("Team review", {"fields": ("review_reason", "review_note")}),
+        ("Restaurant settlement", {"fields": ("settlement_status", "settlement_reference", "settled_at")}),
+    )
+
+    @admin.display(description="Order")
+    def reference(self, obj):
+        return format_html("{} / #{}", str(obj.pk)[:8].upper(), obj.daily_order_number or "-")
+
     inlines = (OrderItemInline,)
 
     def save_model(self, request, obj, form, change):
         if obj.settlement_status == Order.SettlementStatus.SETTLED and obj.settled_at is None:
             from django.utils import timezone
             obj.settled_at = timezone.now()
-        super().save_model(request, obj, form, change)
+        if obj.settlement_status != Order.SettlementStatus.SETTLED:
+            obj.settled_at = None
+        obj.save(update_fields=["settlement_status", "settlement_reference", "settled_at", "review_reason", "review_note"])
 
     def has_add_permission(self, request):
         return False
