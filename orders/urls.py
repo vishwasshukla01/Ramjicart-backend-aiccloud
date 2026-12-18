@@ -37,6 +37,7 @@ urlpatterns = [
     path("customer/checkout/quote", legacy_api(views.checkout_quote, ["POST"])),
     path("customer/orders", legacy_api(views.create_order, ["POST"], "checkout")),
     path("customer/orders/<uuid:order_id>/payment-status", legacy_api(views.cashfree_payment_status, ["GET"], "payment")),
+    path("customer/orders/<uuid:order_id>/reorder", legacy_api(views.reorder_preview, ["GET"])),
     path("customer/orders/history", legacy_api(views.customer_order_history, ["GET"])),
     path("customer/orders/current", legacy_api(views.current_order, ["GET"])),
     path("customer/orders/<uuid:order_id>", legacy_api(views.order_detail, ["GET"])),

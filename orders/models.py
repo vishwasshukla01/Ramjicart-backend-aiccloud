@@ -217,6 +217,7 @@ class Food(models.Model):
         max_digits=10, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))]
     )
     available = models.BooleanField(default=True)
+    archived = models.BooleanField(default=False, editable=False)
     stock_quantity = models.DecimalField(max_digits=9, decimal_places=2, null=True, blank=True)
     quantity_unit = models.CharField(max_length=8, choices=[("piece", "Piece"), ("kg", "Kilogram")], default="piece")
     variants = models.JSONField(default=list, blank=True)
@@ -224,6 +225,10 @@ class Food(models.Model):
 
     class Meta:
         constraints = [
+            models.CheckConstraint(
+                condition=models.Q(archived=False) | models.Q(available=False),
+                name="archived_food_unavailable",
+            ),
             models.UniqueConstraint(
                 fields=["restaurant", "client_request_id"],
                 condition=models.Q(client_request_id__isnull=False),

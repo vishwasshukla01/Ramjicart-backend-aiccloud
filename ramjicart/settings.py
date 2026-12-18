@@ -144,6 +144,8 @@ AXES_ENABLE_RETRY_AFTER_HEADER = True
 AXES_LOCKOUT_CALLABLE = "ramjicart.security.login_lockout_response"
 
 REST_FRAMEWORK = {
+    # Report views handle ?format=csv and ?format=pdf themselves.
+    "URL_FORMAT_OVERRIDE": None,
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ],

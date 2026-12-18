@@ -218,6 +218,43 @@ class DeliveryCartAPITests(TestCase):
         payload.update(overrides)
         return payload
 
+    def test_repeat_order_uses_current_menu_without_reserving_stock(self):
+        self.login_customer()
+        result = self.client.post("/api/customer/orders", self.order_payload(), format="json")
+        order = Order.objects.get(pk=result.json()["orderId"])
+        path = f"/api/customer/orders/{order.pk}/reorder"
+        self.assertEqual(self.client.get(path).status_code, 409)
+        Order.objects.filter(pk=order.pk).update(status=Order.Status.COMPLETED)
+        self.food.variants[0]["price"] = "125.00"
+        self.food.save(update_fields=["variants"])
+        response = self.client.get(path)
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.json()
+        self.assertTrue(data["priceChanged"])
+        item = data["items"][0]
+        self.assertEqual((item["quantity"], item["price"]), (2, 140))
+        self.assertEqual((item["variantId"], item["addonIds"]), ("large", ["cheese"]))
+        self.food.refresh_from_db()
+        self.assertEqual(self.food.stock_quantity, 3)
+        self.assertEqual(Order.objects.count(), 1)
+        Food.objects.filter(pk=self.food.pk).update(stock_quantity=1)
+        self.assertEqual(self.client.get(path).status_code, 409)
+        Food.objects.filter(pk=self.food.pk).update(stock_quantity=3, addons=[])
+        self.assertEqual(self.client.get(path).status_code, 409)
+
+    def test_repeat_weighted_order_and_unavailable_product(self):
+        self.login_customer()
+        Food.objects.filter(pk=self.food.pk).update(quantity_unit="kg", variants=[])
+        payload = self.order_payload(items=[{"foodId": self.food.pk, "quantity": "0.50"}])
+        result = self.client.post("/api/customer/orders", payload, format="json")
+        order = Order.objects.get(pk=result.json()["orderId"])
+        Order.objects.filter(pk=order.pk).update(status=Order.Status.COMPLETED)
+        path = f"/api/customer/orders/{order.pk}/reorder"
+        line = self.client.get(path).json()["items"][0]
+        self.assertEqual((line["quantityUnit"], line["quantity"]), ("kg", 0.5))
+        Food.objects.filter(pk=self.food.pk).update(available=False)
+        self.assertEqual(self.client.get(path).status_code, 409)
+
     def test_checkout_retry_and_changed_payload(self):
         self.login_customer()
         payload = self.order_payload(checkoutKey="13625270-a249-44cf-9f35-cd47a9123710")
@@ -894,6 +931,37 @@ class RestaurantProductImageUploadTests(TestCase):
         media_settings = override_settings(MEDIA_ROOT=self.media_dir.name)
         media_settings.enable()
         self.addCleanup(media_settings.disable)
+
+    def test_logo_and_report_downloads(self):
+        for method in [self.client.post, self.client.put]:
+            result = method("/api/restaurant/profile/logo", {"logo": self._png_upload()}, format="multipart")
+            self.assertEqual(result.status_code, 200, result.content[:120])
+            self.assertEqual(result.json()["logo"], self.client.get("/api/restaurant/profile").json()["logo"])
+        for fmt, mime, signature in [("csv", "text/csv", b"Order,Name"), ("pdf", "application/pdf", b"%PDF")]:
+            report = self.client.get("/api/restaurant/reports?format=" + fmt)
+            self.assertEqual(report.status_code, 200)
+            self.assertTrue(report["Content-Type"].startswith(mime))
+            self.assertIn(signature, report.content)
+
+    def test_remove_ordered_product_preserves_history(self):
+        from .inventory import restore_order_stock
+        product = Food.objects.create(restaurant=self.restaurant, category=self.category,
+                                      name="Roll", price=40, stock_quantity=0)
+        order = Order.objects.create(restaurant=self.restaurant, customer=self.restaurant.owner,
+            customer_name="Test", customer_phone="111", order_type="pickup", item_total=40,
+            commission_percentage=5, commission_amount=2, platform_fee=0, customer_total=40, restaurant_payout=38)
+        line = OrderItem.objects.create(order=order, food=product, food_name="Roll", unit_price=40,
+                                        quantity=1, line_total=40)
+        endpoint = "/api/restaurant/products"
+        result = self.client.delete(f"{endpoint}/{product.pk}")
+        self.assertTrue(result.json()["archived"])
+        self.assertEqual(self.client.get(endpoint).json(), [])
+        restore_order_stock(order)
+        product.refresh_from_db()
+        self.assertTrue(product.archived)
+        self.assertFalse(product.available)
+        line.refresh_from_db()
+        self.assertEqual(line.food_name, "Roll")
 
     def _png_upload(self, name="meal.png"):
         image = BytesIO()

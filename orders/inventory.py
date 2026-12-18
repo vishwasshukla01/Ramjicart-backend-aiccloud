@@ -29,7 +29,7 @@ def restore_order_stock(order):
     for row in quantities:
         Food.objects.filter(pk=row["food_id"]).update(
             stock_quantity=F("stock_quantity") + row["quantity"],
-            available=Case(When(stock_quantity=0, then=True), default=F("available")),
+            available=Case(When(stock_quantity=0, archived=False, then=True), default=F("available")),
         )
 
 

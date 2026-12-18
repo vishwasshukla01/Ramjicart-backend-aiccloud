@@ -2306,7 +2306,11 @@ def restaurant_profile_logo(request):
     restaurant, error = _restaurant_for_request(request)
     if error:
         return error
-    uploaded = request.FILES.get("logo")
+    if request.method == "PUT" and request.content_type == "multipart/form-data":
+        _, files = MultiPartParser(request.META, request, request.upload_handlers).parse()
+    else:
+        files = request.FILES
+    uploaded = files.get("logo")
     if uploaded is None:
         return _error("Choose an image file.")
     if uploaded.size <= 0 or uploaded.size > 3 * 1024 * 1024:
@@ -2435,7 +2439,7 @@ def restaurant_dashboard(request):
         ), default=0),
     )
     return JsonResponse({
-        "totalProducts": restaurant.foods.count(),
+        "totalProducts": restaurant.foods.filter(archived=False).count(),
         "totalOrders": totals["total"],
         "pendingOrders": totals["pending"],
         "completedOrders": totals["completed"],
@@ -2834,7 +2838,7 @@ def restaurant_products(request):
     if error:
         return error
     if request.method == "GET":
-        products = restaurant.foods.select_related("category").prefetch_related("images").order_by("name")
+        products = restaurant.foods.filter(archived=False).select_related("category").prefetch_related("images").order_by("name")
         return JsonResponse([_product_payload(food, request) for food in products], safe=False)
     try:
         data = _json_body(request) if request.content_type == "application/json" else request.POST
@@ -2944,15 +2948,20 @@ def restaurant_product_detail(request, food_id):
     food = get_object_or_404(
         Food.objects.select_related("category").prefetch_related("images"),
         id=food_id,
+        archived=False,
         restaurant=restaurant,
     )
     if request.method == "DELETE":
-        if OrderItem.objects.filter(food=food).exists():
-            food.available = False
-            food.save(update_fields=["available"])
-            return JsonResponse({"message": "This product is part of order history, so it was marked unavailable instead of deleted."})
-        food.delete()
-        return JsonResponse({"message": "Product deleted."})
+        with transaction.atomic():
+            food = get_object_or_404(Food.objects.select_for_update(),
+                                     pk=food.pk, restaurant=restaurant, archived=False)
+            if OrderItem.objects.filter(food=food).exists():
+                food.available = False
+                food.archived = True
+                food.save(update_fields=["available", "archived"])
+                return JsonResponse({"archived": True, "message": "Removed from menu. Past orders are unchanged."})
+            food.delete()
+            return JsonResponse({"archived": False, "message": "Product deleted."})
     try:
         if request.content_type == "application/json":
             data = _json_body(request)
@@ -3038,7 +3047,7 @@ def restaurant_product_detail(request, food_id):
         return _error(" ".join(error.messages))
     replacement_url = image if "image" in data and not uploaded_images else None
     with transaction.atomic():
-        current = get_object_or_404(Food.objects.select_for_update(), pk=food.pk)
+        current = get_object_or_404(Food.objects.select_for_update(), pk=food.pk, archived=False)
         if current.stock_quantity != original_stock:
             return _error("Stock changed while editing. Refresh this product.", 409)
         image_error = _apply_food_images(
@@ -3065,6 +3074,7 @@ def restaurant_product_image_detail(request, food_id, image_id):
     food = get_object_or_404(
         Food.objects.select_related("category").prefetch_related("images"),
         id=food_id,
+        archived=False,
         restaurant=restaurant,
     )
     image = get_object_or_404(FoodImage, id=image_id, food=food)
@@ -3670,6 +3680,52 @@ def current_order(request):
     if order is None:
         return _error("No current order.", 404)
     return order_detail(request, order.id)
+
+
+@require_GET
+def reorder_preview(request, order_id):
+    """Prepare a fresh cart without reserving stock or creating an order."""
+    role_error = _require_role(request, AccountProfile.Role.CUSTOMER)
+    if role_error:
+        return role_error
+    order = get_object_or_404(Order, pk=order_id, customer=request.user)
+    if order.status != Order.Status.COMPLETED:
+        return _error("Only completed orders can be repeated.", 409)
+
+    previous = list(order.items.order_by("pk"))
+    try:
+        submitted = [{
+            "foodId": line.food_id, "quantity": line.quantity,
+            "variantId": line.variant_id,
+            "addonIds": [addon["id"] for addon in line.addons],
+        } for line in previous]
+        current = _order_items({"items": submitted})
+    except ValidationError as error:
+        return _error(" ".join(error.messages), 409)
+    except (KeyError, TypeError, ValueError):
+        return _error("This menu has changed. Please choose items from the menu.", 409)
+
+    cart = []
+    changed = False
+    for old, (food, quantity, variant, variant_id, addons, price) in zip(previous, current):
+        display_name = (f"{food.name} ({variant})" if variant else food.name)[:160]
+        if (food.restaurant_id != order.restaurant_id or display_name != old.food_name
+                or variant != old.variant_name
+                or [a["name"] for a in addons] != [a.get("name") for a in old.addons]):
+            return _error(f"{old.food_name} has changed. Please choose it from the menu.", 409)
+        changed |= price != old.unit_price
+        ids = [a["id"] for a in addons]
+        cart.append({
+            "foodId": food.pk, "name": food.name, "description": food.description,
+            "image": _food_image_url(food, request),
+            "restaurantId": food.restaurant_id, "restaurantName": food.restaurant.name,
+            "quantity": float(quantity), "quantityUnit": food.quantity_unit,
+            "price": float(price), "variantId": variant_id, "variantName": variant,
+            "addons": addons, "addonIds": ids,
+        })
+    response = JsonResponse({"items": cart, "priceChanged": changed})
+    response["Cache-Control"] = "private, no-store"
+    return response
 
 
 @require_GET
