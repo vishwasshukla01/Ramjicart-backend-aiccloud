@@ -39,6 +39,66 @@ from ramjicart.urls import uploaded_media
 
 
 class DeliveryCartAPITests(TestCase):
+
+    @override_settings(CASHFREE_ENABLED=False)
+    def test_rewards_first_completed_order(self):
+        from .models import RewardWallet, RewardSettings
+        from .rewards import register_invite, complete_order
+        self.login_customer()
+        parent = RewardWallet.objects.create(user=get_user_model().objects.create_user(username="parent"))
+        RewardSettings.objects.filter(pk=1).update(first_order_bonus=40)
+        register_invite(self.customer, parent.code)
+        created = self.client.post("/api/customer/orders", self.order_payload(), format="json")
+        order = Order.objects.get(pk=created.json()["orderId"])
+        order.status = Order.Status.COMPLETED
+        order.save(update_fields=["status"])
+        complete_order(order)
+        complete_order(order)
+        parent.refresh_from_db()
+        self.assertEqual(parent.balance, 40)
+
+    def test_rewards_claims(self):
+        from .models import RewardWallet, DailyQuiz, RewardSettings
+        from .rewards import register_invite
+        url = "/api/customer/rewards"
+        self.assertEqual(self.client.get(url).status_code,401)
+        self.login_customer()
+        parent = RewardWallet.objects.create(user=get_user_model().objects.create_user(username="inviter"))
+        RewardSettings.objects.update_or_create(pk=1, defaults={"first_quiz_bonus":10,"welcome_bonus":2})
+        register_invite(self.customer,parent.code)
+        quiz = DailyQuiz.objects.create(question="Test?",option_a="1",option_b="2",option_c="3",correct="B")
+        for body in [{"action":"check"},{"action":"quiz","answer":"B","quiz":quiz.pk}]:
+            result = self.client.post(url,body,format="json")
+            self.assertEqual(result.status_code,200,result.content)
+            self.assertEqual(self.client.post(url,body,format="json").status_code,409)
+        self.assertEqual(result.json()["balance"],12)
+        parent.refresh_from_db()
+        self.assertEqual(parent.balance,10)
+
+    @override_settings(CASHFREE_ENABLED=False)
+    def test_rewards_checkout(self):
+        from .models import RewardWallet, Coupon
+        from .rewards import release
+        self.login_customer()
+        wallet = RewardWallet.objects.create(user=self.customer,balance=100)
+        coupon = Coupon.objects.create(private=True,code="FIRST")
+        def buy(**extra):
+            return self.client.post("/api/customer/orders",dict(self.order_payload(),**extra),format="json")
+        self.assertEqual(buy(coupon="FIRST").status_code,400)
+        coupon.customers.add(self.customer.account_profile)
+        self.assertEqual(buy(coupon="FIRST").status_code,201)
+        self.assertEqual(buy(coupon="FIRST").status_code,400)
+        paid = buy(coinBlocks=1)
+        self.assertEqual(paid.status_code,201,paid.content)
+        order = Order.objects.get(pk=paid.json()["orderId"])
+        self.assertEqual(order.customer_total,295)
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance,0)
+        release(order)
+        release(order)
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance,100)
+
     @override_settings(CASHFREE_ENABLED=False)
     def test_menu_to_pickup_and_delivery(self):
         def partner(role):

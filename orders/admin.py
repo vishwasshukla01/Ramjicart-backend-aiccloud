@@ -300,3 +300,48 @@ class OrderAdmin(PagedAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+from .models import RewardWallet, RewardSettings, DailyQuiz, Coupon, Redemption
+
+
+@admin.register(RewardSettings)
+class RewardSettingsAdmin(admin.ModelAdmin):
+    def has_add_permission(self, request):
+        return not RewardSettings.objects.exists() and super().has_add_permission(request)
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def save_model(self, request, obj, form, change):
+        obj.pk = 1
+        super().save_model(request, obj, form, change)
+
+
+@admin.register(DailyQuiz)
+class DailyQuizAdmin(admin.ModelAdmin):
+    list_display = ("day", "question", "active")
+    ordering = ("-day",)
+
+
+@admin.register(Coupon)
+class CouponAdmin(admin.ModelAdmin):
+    autocomplete_fields = ("customers",)
+    list_display = ("code", "private", "active", "expires", "minimum_order")
+    list_filter = ("private", "active")
+    search_fields = ("code",)
+
+
+@admin.register(RewardWallet)
+class WalletAdmin(admin.ModelAdmin):
+    list_display = ("user", "balance", "code", "referrals", "referral_coins")
+    search_fields = ("user__email", "user__account_profile__phone", "code")
+    readonly_fields = tuple(f.name for f in RewardWallet._meta.fields if f.name != "balance")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def save_model(self, request, obj, form, change):
+        obj.save(update_fields=["balance"])

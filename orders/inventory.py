@@ -21,6 +21,8 @@ def fail_pending_payment(pk, reason):
 
 
 def restore_order_stock(order):
+    from .rewards import release
+    release(order)
     quantities = (
         order.items.filter(food__stock_quantity__isnull=False)
         .values("food_id")

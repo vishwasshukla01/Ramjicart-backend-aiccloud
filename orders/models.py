@@ -541,3 +541,100 @@ class OrderItem(models.Model):
 class DailyOrderSequence(models.Model):
     day = models.DateField(primary_key=True)
     last_number = models.PositiveIntegerField(default=0)
+
+# Rewards retain current state only, plus redemptions attached to orders.
+def referral_code():
+    return secrets.token_hex(6).upper()
+
+
+def weekly_rewards():
+    return [5, 10, 10, 15, 15, 20, 25]
+
+
+class RewardSettings(models.Model):
+    enabled = models.BooleanField(default=True)
+    weekly = models.JSONField(default=weekly_rewards, help_text="Seven daily coin amounts, e.g. [5,10,10,15,15,20,25]")
+    quiz_coins = models.PositiveIntegerField(default=5)
+    coins_per_block = models.PositiveIntegerField(default=100, validators=[MinValueValidator(1)])
+    rupees_per_block = models.PositiveIntegerField(default=5, validators=[MinValueValidator(1)])
+    minimum_order = models.PositiveIntegerField(default=199)
+    max_blocks = models.PositiveIntegerField(default=1)
+    referrals_enabled = models.BooleanField(default=True)
+    daily_invites = models.PositiveIntegerField(default=10, help_text="Maximum credited new signups per inviter per day")
+    signup_bonus = models.PositiveIntegerField(default=0)
+    welcome_bonus = models.PositiveIntegerField(default=0)
+    first_quiz_bonus = models.PositiveIntegerField(default=0)
+    first_order_bonus = models.PositiveIntegerField(default=0)
+    referral_min_order = models.PositiveIntegerField(default=199)
+    show_ads = models.BooleanField(default=True)
+
+    class Meta:
+        verbose_name_plural = "Reward settings"
+
+    def clean(self):
+        if not isinstance(self.weekly, list) or len(self.weekly) != 7 or any(
+            type(v) is not int or not 0 <= v <= 100000 for v in self.weekly
+        ):
+            raise ValidationError({"weekly": "Enter seven non-negative integers up to 100000."})
+
+    def __str__(self):
+        return "Ramji Coins and referrals"
+
+
+class RewardWallet(models.Model):
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    balance = models.PositiveBigIntegerField(default=0)
+    code = models.CharField(max_length=12, unique=True, default=referral_code)
+    inviter = models.ForeignKey("self", null=True, on_delete=models.SET_NULL)
+    invite_day = models.DateField(null=True)
+    invites_today = models.PositiveIntegerField(default=0)
+    referrals = models.PositiveIntegerField(default=0)
+    referral_coins = models.PositiveBigIntegerField(default=0)
+    order_done = models.BooleanField(default=False)
+    last_check = models.DateField(null=True)
+    streak = models.PositiveSmallIntegerField(default=0)
+    last_quiz = models.DateField(null=True)
+    quiz_correct = models.BooleanField(default=False)
+
+    def __str__(self):
+        return str(self.user)
+
+
+class DailyQuiz(models.Model):
+    day = models.DateField(unique=True, default=timezone.localdate)
+    question = models.CharField(max_length=240)
+    option_a = models.CharField(max_length=90)
+    option_b = models.CharField(max_length=90)
+    option_c = models.CharField(max_length=90)
+    correct = models.CharField(max_length=1, choices=[(x,x) for x in "ABC"])
+    active = models.BooleanField(default=True)
+
+    def __str__(self):
+        return self.question
+
+
+class Coupon(models.Model):
+    code = models.SlugField(unique=True)
+    private = models.BooleanField(default=False, help_text="Only selected customers can see and use private coupons.")
+    customers = models.ManyToManyField(AccountProfile, blank=True, limit_choices_to={"role":"customer"})
+    active = models.BooleanField(default=True)
+    expires = models.DateField(null=True, blank=True)
+    minimum_order = models.PositiveIntegerField(default=0)
+    free_delivery = models.BooleanField(default=False)
+    rupees = models.PositiveIntegerField(default=5, help_text="Ignored for free delivery. One use per customer.")
+
+    def clean(self):
+        self.code = (self.code or "").upper()
+        if not self.free_delivery and not self.rupees:
+            raise ValidationError("Enter an amount or select free delivery.")
+
+    def __str__(self):
+        return self.code
+
+
+class Redemption(models.Model):
+    order = models.OneToOneField(Order, on_delete=models.PROTECT)
+    coupon = models.ForeignKey(Coupon, null=True, on_delete=models.PROTECT)
+    coins = models.PositiveIntegerField(default=0)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    released = models.BooleanField(default=False)

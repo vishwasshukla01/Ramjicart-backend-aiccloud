@@ -533,6 +533,8 @@ def auth_register(request):
             phone=phone,
             firebase_uid=firebase_identity["uid"] if firebase_identity else None,
         )
+        from .rewards import register_invite
+        register_invite(user, data.get("referral"))
     if firebase_identity and data.get("loginImmediately") is True:
         response = _token_response(request, user, profile, message="Registration successful.")
         response.status_code = 201
@@ -1573,6 +1575,8 @@ def checkout_quote(request):
         data = _json_body(request)
         order_type = data.get("orderType", "")
         _, _, quote = _quote_for_items(data, order_type)
+        from .rewards import discount
+        discount(request.user, data, quote)
     except ValueError as error:
         return _error(str(error))
     except ValidationError as error:
@@ -1615,6 +1619,9 @@ def create_order(request):
                 return _checkout_retry(previous, fingerprint)
         order_type = data.get("orderType", "")
         items, restaurant, quote = _quote_for_items(data, order_type)
+        from .rewards import discount
+        original_quote = quote.copy()
+        discount(request.user, data, quote)
     except ValueError as error:
         return _error(str(error))
     except ValidationError as error:
@@ -1742,6 +1749,7 @@ def create_order(request):
                     for food, quantity, variant_name, variant_id, addons, unit_price in locked_items
                 ]
             )
+            discount(request.user, data, original_quote, order)
             deduct_locked_stock(order, locked_foods, quantity_by_food)
     except IntegrityError:
         previous = Order.objects.filter(customer=request.user, checkout_key=key).first() if key else None
@@ -3599,8 +3607,10 @@ def _confirm_order_with_code(order, code, completion_label, allowed_statuses):
                 confirmation_attempts=F("confirmation_attempts") + 1
             )
             return _error("Confirmation code is incorrect.", 400)
+        from .rewards import complete_order
         locked_order.status = Order.Status.COMPLETED
         locked_order.save(update_fields=["status"])
+        complete_order(locked_order)
         if locked_order.delivery_partner_id and not Order.objects.filter(
             delivery_partner_id=locked_order.delivery_partner_id,
             status__in=[Order.Status.ASSIGNED, Order.Status.PICKED_UP, Order.Status.OUT_FOR_DELIVERY],
