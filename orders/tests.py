@@ -39,6 +39,23 @@ from ramjicart.urls import uploaded_media
 
 
 class DeliveryCartAPITests(TestCase):
+    def test_menu_queries_do_not_grow_per_product(self):
+        import json
+        from .views import foods, popular_foods
+
+        self.restaurant.city = "Basti"
+        self.restaurant.save(update_fields=["city"])
+        Food.objects.bulk_create([
+            Food(restaurant=self.restaurant, name=f"Item {i}", price=20, available=True)
+            for i in range(12)
+        ])
+        request = RequestFactory().get("/", {"city": "Basti"})
+        for view, expected in ((foods, 13), (popular_foods, 4)):
+            # Nearby shops, category exclusions, menu and images.
+            with self.subTest(view=view.__name__), self.assertNumQueries(4):
+                response = view(request)
+            self.assertEqual(len(json.loads(response.content)), expected)
+
 
     @override_settings(CASHFREE_ENABLED=False)
     def test_rewards_first_completed_order(self):

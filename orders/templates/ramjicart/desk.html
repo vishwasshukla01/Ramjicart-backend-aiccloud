@@ -1,0 +1,19 @@
+{% extends "admin/base_site.html" %}
+{% block extrastyle %}{{block.super}}
+<style>
+.rc{max-width:1340px;margin:auto}.rc form,.rc nav{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin:16px 0}
+.rc .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:12px;margin:20px 0}
+.rc article,.rc .table{padding:16px;border-radius:14px;border:1px solid var(--hairline-color);overflow:auto}
+.rc article strong{display:block;font-size:19px;margin-top:6px}
+.rc table{width:100%}.rc td,.rc th{padding:12px;vertical-align:middle}
+.rc button,.rc .go{display:inline-block;background:#07594c;color:white;padding:10px 14px;border-radius:9px;border:0;cursor:pointer}
+.rc h2{margin-top:24px}.rc small{color:var(--body-quiet-color)}
+</style>{% endblock %}
+{% block content %}<div class="rc">
+<nav><a href="{% url 'admin:index' %}">Admin home</a>
+{% if perms.orders.view_operations %}<a href="{% url 'company' %}">All restaurants</a>{% endif %}
+{% if perms.orders.view_supportticket %}<a href="{% url 'admin:orders_supportticket_changelist' %}">Complaints</a>{% endif %}
+{% if perms.orders.add_supportticket %}<a class="go" href="{% url 'admin:orders_supportticket_add' %}{% if shop %}?restaurant={{shop.id}}{% endif %}">New complaint</a>{% endif %}
+{% if perms.orders.view_sales_report %}<a href="{% url 'sales' %}{% if shop %}?shop={{shop.id}}{% endif %}">Sales &amp; fees</a>{% endif %}</nav>
+{% block panel %}{% endblock %}
+</div>{% endblock %}

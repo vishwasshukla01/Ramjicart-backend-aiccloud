@@ -345,3 +345,98 @@ class WalletAdmin(admin.ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         obj.save(update_fields=["balance"])
+
+
+from .models import DailyAccess, DailyPlan, DailyReceipt, DailySubscription
+
+
+@admin.register(DailyAccess)
+class DailyAccessAdmin(admin.ModelAdmin):
+    raw_id_fields = ("restaurant",)
+    list_display = ("restaurant", "enabled", "pincodes")
+    list_filter = ("enabled",)
+
+
+class DailyReadOnly(admin.ModelAdmin):
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(DailyPlan)
+class DailyPlanAdmin(admin.ModelAdmin):
+    list_display = ("food", "enabled", "fee", "morning", "evening")
+    list_select_related = ("food",)
+
+
+@admin.register(DailySubscription)
+class DailySubscriptionAdmin(DailyReadOnly):
+    list_display = ("title", "pincode", "state", "slot", "delivered", "days", "next_day", "paused_until")
+    list_filter = ("state", "slot")
+    exclude = ("code", "session_id")
+
+
+@admin.register(DailyReceipt)
+class DailyReceiptAdmin(DailyReadOnly):
+    list_display = ("day", "shop", "item", "goods", "fee", "advance_used", "completed_at")
+    list_select_related = ("subscription__plan__food__restaurant",)
+    date_hierarchy = "day"
+    list_filter = ("subscription__slot", "subscription__plan__food__restaurant")
+    actions = ["totals"]
+
+    def shop(self, row):
+        return row.subscription.plan.food.restaurant.name
+
+    def item(self, row):
+        return row.subscription.title
+
+    @admin.action(description="Total selected Daily sales and delivery fees", permissions=["view"])
+    def totals(self, request, queryset):
+        from django.db.models import Sum
+        summary = queryset.aggregate(goods=Sum("goods"), fees=Sum("fee"))
+        self.message_user(request, f"Goods INR {summary['goods']} / Delivery INR {summary['fees']}")
+
+
+from .models import DailyPayment
+
+
+@admin.register(DailyPayment)
+class DailyPaymentAdmin(DailyReadOnly):
+    list_display = ("subscription_id", "payment_id", "amount", "status", "created_at")
+    list_filter = ("status",)
+    search_fields = ("payment_id", "subscription__gateway_id")
+
+
+from .models import SupportTicket
+
+
+@admin.register(SupportTicket)
+class SupportTicketAdmin(PagedAdmin):
+    list_display = ("id", "subject", "restaurant", "state", "assigned_to", "updated_at")
+    list_filter = ("state", "created_at")
+    list_select_related = ("restaurant", "assigned_to")
+    search_fields = ("subject", "restaurant__name", "=id")
+    ordering = ("-updated_at",)
+    readonly_fields = ("created_by", "created_at", "updated_at")
+    raw_id_fields = ("restaurant", "order", "subscription")
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == "assigned_to":
+            from django.contrib.auth import get_user_model
+            kwargs["queryset"] = get_user_model().objects.filter(
+                is_staff=True, is_active=True, is_superuser=False
+            ).order_by("username")
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            obj.created_by = request.user
+        super().save_model(request, obj, form, change)
+
+    def has_delete_permission(self, request, obj=None):
+        return False

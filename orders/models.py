@@ -524,6 +524,7 @@ class Order(models.Model):
 
 
 class OrderItem(models.Model):
+    sale_category = models.CharField(max_length=100, blank=True, editable=False)
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="items")
     food = models.ForeignKey(Food, on_delete=models.PROTECT)
     food_name = models.CharField(max_length=160)
@@ -638,3 +639,127 @@ class Redemption(models.Model):
     coins = models.PositiveIntegerField(default=0)
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     released = models.BooleanField(default=False)
+
+
+
+class DailyAccess(models.Model):
+    """Only administrators can authorise a shop for self-delivered plans."""
+    restaurant = models.OneToOneField(Restaurant, on_delete=models.PROTECT)
+    enabled = models.BooleanField(default=False)
+    pincodes = models.CharField(max_length=500, help_text="Comma-separated six-digit delivery PIN codes")
+
+    def clean(self):
+        import re
+        if not re.fullmatch(r"[1-9][0-9]{5}(?:,\s*[1-9][0-9]{5})*", self.pincodes or ""):
+            raise ValidationError({"pincodes": "Enter six-digit PIN codes separated by commas."})
+
+
+class DailyPlan(models.Model):
+    food = models.OneToOneField(Food, on_delete=models.PROTECT)
+    enabled = models.BooleanField(default=True)
+    fee = models.DecimalField(max_digits=8, decimal_places=2, default=0)
+    morning = models.BooleanField(default=True)
+    evening = models.BooleanField(default=False)
+
+
+class DailySubscription(models.Model):
+    sale_category = models.CharField(max_length=100, blank=True, editable=False)
+    customer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    plan = models.ForeignKey(DailyPlan, on_delete=models.PROTECT)
+    gateway_id = models.CharField(max_length=45, unique=True, null=True, editable=False)
+    session_id = models.TextField(blank=True, editable=False)
+    advance = models.DecimalField(max_digits=13, decimal_places=2, default=0)
+    terms_accepted_at = models.DateTimeField(null=True, editable=False)
+    title = models.CharField(max_length=160)
+    price = models.DecimalField(max_digits=10, decimal_places=2)
+    fee = models.DecimalField(max_digits=8, decimal_places=2)
+    slot = models.CharField(max_length=10)
+    address = models.CharField(max_length=300)
+    phone = models.CharField(max_length=10)
+    pincode = models.CharField(max_length=6)
+    days = models.PositiveSmallIntegerField()
+    delivered = models.PositiveSmallIntegerField(default=0)
+    next_day = models.DateField()
+    state = models.CharField(max_length=12, default="active")
+    paused_until = models.DateField(null=True)
+    extra = models.JSONField(default=dict)
+    revision = models.PositiveIntegerField(default=0)
+    code = models.CharField(max_length=6, blank=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["plan", "state", "next_day"], name="daily_shop_queue"),
+            models.Index(fields=["customer", "state"], name="daily_customer_plans"),
+        ]
+        constraints = [
+            models.UniqueConstraint(fields=["customer", "plan", "slot"],
+                condition=models.Q(state__in=["pending", "review", "active", "packing", "out"]), name="daily_one_live_slot"),
+        ]
+
+
+class DailyReceipt(models.Model):
+    extra_category = models.CharField(max_length=100, blank=True, editable=False)
+    extra_sales = models.DecimalField(max_digits=12, decimal_places=2, default=0, editable=False)
+    sale_category = models.CharField(max_length=100, blank=True, editable=False)
+    subscription = models.ForeignKey(DailySubscription, on_delete=models.PROTECT)
+    day = models.DateField(db_index=True)
+    extra = models.JSONField(default=dict)
+    advance_used = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    goods = models.DecimalField(max_digits=12, decimal_places=2)
+    fee = models.DecimalField(max_digits=8, decimal_places=2)
+    completed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["subscription", "day"], name="daily_once_per_day")]
+
+
+class DailyPayment(models.Model):
+    subscription = models.ForeignKey(DailySubscription, on_delete=models.PROTECT)
+    payment_id = models.CharField(max_length=100, unique=True)
+    amount = models.DecimalField(max_digits=13, decimal_places=2)
+    status = models.CharField(max_length=16, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class SupportTicket(models.Model):
+    class State(models.TextChoices):
+        OPEN = "open", "Open"
+        WORKING = "working", "In progress"
+        ESCALATED = "escalated", "Escalated"
+        RESOLVED = "resolved", "Resolved"
+
+    restaurant = models.ForeignKey(Restaurant, on_delete=models.PROTECT)
+    order = models.ForeignKey(Order, blank=True, null=True, on_delete=models.PROTECT)
+    subscription = models.ForeignKey(DailySubscription, blank=True, null=True, on_delete=models.PROTECT)
+    subject = models.CharField(max_length=160)
+    description = models.TextField(help_text="Never enter passwords, card details or delivery codes.")
+    assigned_to = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                    on_delete=models.SET_NULL, related_name="assigned_cases")
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL,
+                                  editable=False, related_name="opened_cases")
+    state = models.CharField(max_length=12, choices=State.choices, default=State.OPEN, db_index=True)
+    resolution = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "support complaint"
+        permissions = [
+            ("view_operations", "View company directory and order status"),
+            ("view_sales_report", "View and export company sales"),
+        ]
+
+    def clean(self):
+        if self.order_id and self.order.restaurant_id != self.restaurant_id:
+            raise ValidationError({"order": "Choose an order belonging to this shop."})
+        if self.subscription_id and self.subscription.plan.food.restaurant_id != self.restaurant_id:
+            raise ValidationError({"subscription": "Subscription belongs to a different shop."})
+        if self.order_id and self.subscription_id:
+            raise ValidationError("Link either a regular order or a Daily subscription.")
+        if self.state == self.State.RESOLVED and not self.resolution.strip():
+            raise ValidationError({"resolution": "Describe how the complaint was resolved."})
+
+    def __str__(self):
+        return f"#{self.pk} {self.subject}"

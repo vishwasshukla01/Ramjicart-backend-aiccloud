@@ -24,6 +24,11 @@
 </style>
 {% endblock %}
 {% block content %}
+<div class="rc-period">
+{% if perms.orders.view_operations %}<a href="{% url 'company' %}">Company operations</a>{% endif %}
+{% if perms.orders.view_supportticket %}<a href="{% url 'admin:orders_supportticket_changelist' %}">Complaints</a>{% endif %}
+{% if perms.orders.view_sales_report %}<a href="{% url 'sales' %}">Category sales &amp; charges</a>{% endif %}
+</div>
 {% business_overview %}
 {{ block.super }}
 {% endblock %}

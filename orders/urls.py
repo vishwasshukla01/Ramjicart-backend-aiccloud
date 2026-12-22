@@ -4,9 +4,11 @@ from .api import AuthTokenRefreshView, legacy_api
 from .streaming import restaurant_order_events
 
 
-from . import rewards
+from . import rewards, daily
 
 urlpatterns = [
+    path("customer/daily", legacy_api(daily.daily, ["GET", "POST"])),
+    path("restaurant/daily", legacy_api(daily.seller_daily, ["GET", "POST"])),
     path("customer/rewards", legacy_api(rewards.dashboard, ["GET", "POST"])),
     path("config/public", legacy_api(views.public_client_config, ["GET"])),
     path("auth/register", legacy_api(views.auth_register, ["POST"], "register")),

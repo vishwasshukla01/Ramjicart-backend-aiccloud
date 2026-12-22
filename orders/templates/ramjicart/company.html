@@ -1,0 +1,26 @@
+{% extends "ramjicart/desk.html" %}
+{% block panel %}
+{% if shop %}
+<h2>{{shop.name}} · #{{shop.id}}</h2>
+<p>{{shop.registration_number}} · {{shop.address}} · {{shop.city}} {{shop.pincode}} · {{shop.phone}} · {{shop.email}}</p>
+<p>Approved {{shop.approved|yesno:"Yes,No"}} · Accepting orders {{shop.accepting_orders|yesno:"Yes,No"}} · Daily self-delivery {{shop.dailyaccess__enabled|yesno:"Enabled,Off,Off"}}</p>
+<h2>Daily subscriptions</h2><div class="table"><table><tr><th>ID</th><th>Pack</th><th>State</th><th>Slot</th><th>Delivered</th><th>Support</th></tr>
+{% for r in daily %}<tr><td>{{r.pk}}</td><td>{{r.title}}</td><td>{{r.state}}</td><td>{{r.slot}}</td><td>{{r.delivered}} / {{r.days}}</td>
+<td>{% if perms.orders.add_supportticket %}<a href="{% url 'admin:orders_supportticket_add' %}?restaurant={{shop.id}}&amp;subscription={{r.pk}}">Open complaint</a>{% endif %}</td></tr>
+{% empty %}<tr><td colspan="6">No subscriptions</td></tr>{% endfor %}</table></div>
+<nav>{% if daily.has_previous %}<a href="?shop={{shop.id}}&amp;dp={{daily.previous_page_number}}">Previous subscriptions</a>{% endif %}{% if daily.has_next %}<a href="?shop={{shop.id}}&amp;dp={{daily.next_page_number}}">Next subscriptions</a>{% endif %}</nav>
+<h2>Orders</h2><div class="table"><table><tr><th>Order</th><th>Placed</th><th>Type</th><th>Status</th><th>Payment</th><th>Refund</th><th>Support</th></tr>
+{% for r in page %}<tr><td>#{{r.daily_order_number|default:"—"}}<br><small>{{r.pk}}</small></td><td>{{r.created_at}}</td><td>{{r.order_type}}</td><td>{{r.status}}</td><td>{{r.gateway_payment_status}}</td><td>{{r.refund_status}}</td>
+<td>{% if perms.orders.add_supportticket %}<a href="{% url 'admin:orders_supportticket_add' %}?restaurant={{shop.id}}&amp;order={{r.pk}}">Open complaint</a>{% endif %}</td></tr>
+{% empty %}<tr><td colspan="7">No orders</td></tr>{% endfor %}</table></div>
+{% else %}
+<form><input type="search" name="q" value="{{q}}" placeholder="Name, city, PIN, phone or registration" size="36"><button>Search</button></form>
+<h2>{{page.paginator.count}} restaurants</h2>
+<div class="table"><table><tr><th>Restaurant</th><th>City / PIN</th><th>Business phone</th><th>Approval</th><th>Daily</th><th></th></tr>
+{% for r in page %}<tr><td><b>{{r.name}}</b> · #{{r.id}}<br>{{r.registration_number}}</td><td>{{r.city}} {{r.pincode}}</td><td>{{r.phone}}</td><td>{{r.approved|yesno:"Approved,Pending"}}</td><td>{{r.dailyaccess__enabled|yesno:"Enabled,Off,Off"}}</td>
+<td><a class="go" href="?shop={{r.id}}">View details</a></td></tr>{% empty %}<tr><td colspan="6">No matching restaurants</td></tr>{% endfor %}</table></div>
+{% endif %}
+<nav>{% if page.has_previous %}<a href="?{% if shop %}shop={{shop.id}}&amp;{% endif %}q={{q|urlencode}}&amp;page={{page.previous_page_number}}">Previous</a>{% endif %}
+Page {{page.number}} / {{page.paginator.num_pages}}
+{% if page.has_next %}<a href="?{% if shop %}shop={{shop.id}}&amp;{% endif %}q={{q|urlencode}}&amp;page={{page.next_page_number}}">Next</a>{% endif %}</nav>
+{% endblock %}

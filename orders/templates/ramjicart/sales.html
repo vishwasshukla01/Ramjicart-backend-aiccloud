@@ -1,0 +1,16 @@
+{% extends "ramjicart/desk.html" %}
+{% block panel %}
+<form>
+<label>From <input name="start" type="date" required value="{{first}}"></label>
+<label>To <input name="end" type="date" required value="{{last}}"></label>
+<label>Restaurant ID <input name="shop" type="number" min="1" placeholder="All" value="{{shop.pk|default:''}}"></label>
+<button>Show totals</button><button name="download" value="csv">Download CSV</button></form>
+<h2>{{shop.name|default:"All restaurants"}} · {{regular}} completed orders · {{daily}} Daily deliveries</h2>
+<p>IST · Regular orders grouped by date placed, Daily receipts by delivery day. Cancelled orders excluded. Gross sales before discounts. No GST calculated.</p>
+<div class="table"><table><tr><th>Source</th><th>Category</th><th>Lines</th><th>Sales</th></tr>
+{% for source,label,lines,amount in rows %}<tr><td>{{source}}</td><td>{{label}}</td><td>{{lines}}</td><td>₹{{amount|floatformat:2}}</td></tr>
+{% empty %}<tr><td colspan="4">No completed sales for these dates.</td></tr>{% endfor %}</table></div>
+{% if legacy %}<p>{{legacy}} older order lines use today's menu categories because the original categories were not recorded.</p>{% endif %}
+<h2>Sales &amp; charges</h2><p>Independent totals, not additive. Delivery is counted once per order. Daily advances are shown only as applied to delivered packs.</p>
+<div class="tiles">{% for label,value in summary %}<article>{{label}}<strong>₹{{value|floatformat:2}}</strong></article>{% endfor %}</div>
+{% endblock %}

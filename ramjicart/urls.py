@@ -10,6 +10,7 @@ from django.core.files.storage import default_storage
 from django.contrib import admin
 from django.http import FileResponse, Http404, JsonResponse
 from notifications import api as notification_api
+from orders import operations
 from django.urls import include, path
 from django.views.decorators.http import require_safe
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
@@ -85,6 +86,8 @@ urlpatterns = [
     path("api/notifications", notification_api.inbox),
     path("api/notifications/device", notification_api.device),
     path("media/<path:path>", uploaded_media, name="uploaded-media"),
+    path("admin/company/", admin.site.admin_view(operations.company), name="company"),
+    path("admin/sales/", admin.site.admin_view(operations.sales), name="sales"),
     path("admin/", admin.site.urls),
     path("api/schema/", documentation(SpectacularAPIView.as_view()), name="schema"),
     path("api/docs/", documentation(SpectacularSwaggerView.as_view(url_name="schema")), name="api-docs"),
