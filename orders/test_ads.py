@@ -1,0 +1,124 @@
+from unittest.mock import patch
+from django.contrib.auth import get_user_model
+from django.test import TestCase, override_settings
+from rest_framework.test import APIClient
+from .ads import record
+from .models import Restaurant, AccountProfile, AdCampaign, AdView
+
+
+@override_settings(CASHFREE_ENABLED=True, ADS_CHECKOUT_ENABLED=True, AD_RATE_PAISE=5)
+class PromotionTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.seller = self.account("restaurant")
+        self.buyer = self.account("customer")
+        self.shop = Restaurant.objects.create(owner=self.seller, approved=True, name="Corner",
+                                              email="demo@example.org", latitude=26, longitude=82)
+        self.panel(action="create", radius=3, budget=100, daily=10, rate=5, house=True, payment="fake")
+        self.ad = AdCampaign.objects.get()
+        self.payment = dict(payment_amount="100.00", payment_currency="INR",
+                            payment_status="SUCCESS", cf_payment_id="123")
+
+    def account(self, role):
+        user = get_user_model().objects.create_user(username=role)
+        AccountProfile.objects.update_or_create(user=user, defaults=dict(role=role, approved=True))
+        return user
+
+    def panel(self, **data):
+        self.client.force_authenticate(self.seller)
+        return self.client.post("/api/restaurant/ads", data, format="json")
+
+    def slot(self, **data):
+        self.client.force_authenticate(self.buyer)
+        res = self.client.post("/api/customer/ad", data or dict(lat=26, lng=82), format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+        return res.json()
+
+    def test_direct_payment(self):
+        self.assertTrue(self.ad.approved)
+        self.assertFalse(self.ad.house or self.ad.payment)
+        self.assertIsNone(self.slot()["ad"])
+        active = dict(order_id=self.ad.gateway, order_status="ACTIVE", payment_session_id="demo")
+        with patch("orders.views._cashfree_api", return_value=active) as api:
+            self.assertEqual(self.panel(action="pay", id=self.ad.id).json()["paymentSessionId"], "demo")
+            self.assertEqual(api.call_args.args[2]["order_amount"], 100)
+        self.assertIsNone(self.slot()["ad"])
+        with patch("orders.views._cashfree_api", side_effect=[dict(active, order_status="PAID"), [self.payment]]):
+            self.assertTrue(self.panel(action="verify", id=self.ad.id).json()["paid"])
+        self.assertFalse(self.slot()["ad"]["house"])
+        self.assertTrue(record(self.ad.gateway, self.payment))
+        self.assertFalse(record(self.ad.gateway, dict(self.payment, cf_payment_id="456")))
+
+    def test_fallback(self):
+        AdCampaign.objects.create(shop=self.shop, headline="Local", approved=True, house=True)
+        for invalid in [dict(payment_status="FAILED"), dict(payment_amount="1"), dict(payment_currency="USD")]:
+            self.assertFalse(record(self.ad.gateway, dict(self.payment, **invalid)))
+        self.assertTrue(self.slot()["ad"]["house"])
+        record(self.ad.gateway, self.payment)
+        self.assertFalse(self.slot()["ad"]["house"])
+        self.panel(action="pause", id=self.ad.pk)
+        self.assertTrue(self.slot()["ad"]["house"])
+        self.assertIsNone(self.slot(lat=28, lng=82)["ad"])
+
+    def test_signed_payment_event(self):
+        import base64
+        import hashlib
+        import hmac
+        import json
+        from django.urls import reverse
+        body = json.dumps({"data": {"order": {"order_id": self.ad.gateway}, "payment": self.payment}})
+        sig = base64.b64encode(hmac.new(b"local", ("123"+body).encode(), hashlib.sha256).digest()).decode()
+        with override_settings(CASHFREE_SECRET_KEY="local"):
+            for signature, status in [("invalid", 401), (sig, 200), (sig, 200)]:
+                response = self.client.post(reverse("cashfree-webhook"), body, content_type="application/json",
+                    HTTP_X_WEBHOOK_TIMESTAMP="123", HTTP_X_WEBHOOK_SIGNATURE=signature)
+                self.assertEqual(response.status_code, status)
+        self.ad.refresh_from_db()
+        self.assertEqual(self.ad.payment, "123")
+
+    def test_viewer_limit(self):
+        self.assertEqual(self.panel(action="create", radius=2, budget=100, daily=10,
+                                    rate=5, viewLimit=30).status_code, 200)
+        self.assertEqual(AdCampaign.objects.last().daily, 150)
+        self.assertEqual(self.panel(action="limit", id=self.ad.id, viewLimit=0).status_code, 400)
+        self.panel(action="limit", id=self.ad.id, viewLimit=1)
+        record(self.ad.gateway, self.payment)
+        with patch("orders.ads.time", **{"time.return_value": 10}):
+            ticket = self.slot()["ad"]["ticket"]
+        self.assertTrue(self.slot(ticket=ticket)["counted"])
+        self.buyer = get_user_model().objects.create_user(username="another")
+        AccountProfile.objects.update_or_create(user=self.buyer, defaults=dict(role="customer", approved=True))
+        self.assertIsNone(self.slot()["ad"])
+        self.panel(action="limit", id=self.ad.id, viewLimit=2)
+        self.assertIsNotNone(self.slot()["ad"])
+
+    def test_daily_cap(self):
+        from django.utils import timezone
+        record(self.ad.gateway, self.payment)
+        AdCampaign.objects.update(today=1000, day=timezone.localdate())
+        self.assertIsNone(self.slot()["ad"])
+
+    def test_disabled_checkout(self):
+        with override_settings(ADS_CHECKOUT_ENABLED=False):
+            self.assertEqual(self.panel(action="pay", id=self.ad.id).status_code, 503)
+
+    def test_charge_once(self):
+        record(self.ad.gateway, self.payment)
+        with patch("orders.ads.time", **{"time.return_value": 10}):
+            ticket = self.slot()["ad"]["ticket"]
+            self.assertFalse(self.slot(ticket=ticket)["counted"])
+        self.assertTrue(self.slot(ticket=ticket)["counted"])
+        self.assertFalse(self.slot(ticket=ticket)["counted"])
+        self.ad.refresh_from_db()
+        self.assertEqual(self.ad.spent, 5)
+        self.assertEqual(AdView.objects.count(), 1)
+
+    def test_limits_and_owner_block(self):
+        record(self.ad.gateway, self.payment)
+        ticket = self.slot()["ad"]["ticket"]
+        AdCampaign.objects.update(spent=10000)
+        self.assertFalse(self.slot(ticket=ticket)["counted"])
+        self.assertIsNone(self.slot()["ad"])
+        AdCampaign.objects.update(spent=0, approved=False)
+        self.panel(action="resume", id=self.ad.id)
+        self.assertIsNone(self.slot()["ad"])

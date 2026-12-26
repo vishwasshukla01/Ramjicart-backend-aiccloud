@@ -440,3 +440,48 @@ class SupportTicketAdmin(PagedAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+from .models import WhatsAppPolicy
+
+
+@admin.register(WhatsAppPolicy)
+class WhatsAppPolicyAdmin(admin.ModelAdmin):
+    list_display = ("__str__", "enabled", "daily_limit")
+
+    def has_add_permission(self, request):
+        return super().has_add_permission(request) and not WhatsAppPolicy.objects.exists()
+
+
+from .models import AdCampaign
+
+
+@admin.register(AdCampaign)
+class CampaignAdmin(admin.ModelAdmin):
+    list_display = ("headline", "shop", "house", "approved", "paused", "budget", "spent", "payment")
+    list_filter = ("house", "approved", "paused")
+    fields = ("shop", "headline", "radius", "house", "approved", "paused", "budget", "daily",
+              "rate", "spent", "payment", "gateway")
+    def has_module_permission(self, request):
+        return request.user.is_superuser
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+    has_view_permission = has_change_permission
+    has_add_permission = has_change_permission
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def get_readonly_fields(self, request, obj=None):
+        editable = {"approved", "paused"}
+        if not obj or obj.house:
+            editable.update({"shop", "headline", "radius"})
+        return [field for field in self.fields if field not in editable]
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            obj.house = True
+            super().save_model(request, obj, form, change)
+        elif form.changed_data:
+            obj.save(update_fields=form.changed_data)

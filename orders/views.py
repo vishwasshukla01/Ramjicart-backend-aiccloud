@@ -150,10 +150,12 @@ class CashfreeAPIError(RuntimeError):
 
 @require_GET
 def public_client_config(_request):
+    from .whatsapp import policy
     return JsonResponse(
         {
             "googleMapsApiKey": settings.GOOGLE_MAPS_API_KEY,
             "googleMapsMapId": settings.GOOGLE_MAPS_MAP_ID,
+            "whatsappLogin": bool(policy()),
             "firebaseEnabled": settings.FIREBASE_AUTH_ENABLED,
             "pushKey": settings.FIREBASE_VAPID_PUBLIC_KEY if settings.NOTIFICATIONS_PUSH_ENABLED else "",
             "firebaseSdkVersion": settings.FIREBASE_JS_SDK_VERSION,
@@ -290,7 +292,7 @@ def _firebase_identity(data, require_verified):
         return None, _error("Firebase account is missing a verified email.", 401)
     if require_verified and not claims.get("email_verified"):
         return None, _error("Verify your email before signing in.", 403)
-    return {"uid": claims["uid"], "email": email}, None
+    return {"uid": claims["uid"], "email": email, "provider": claims.get("firebase", {}).get("sign_in_provider")}, None
 
 
 def _food_image_url(food, request=None):
@@ -499,6 +501,9 @@ def auth_register(request):
         data = _json_body(request)
     except ValueError as error:
         return _error(str(error))
+    from . import whatsapp
+    if whatsapp.policy():
+        return whatsapp.register(request, data)
     name = str(data.get("fullname", "")).strip()
     email = str(data.get("email", "")).strip().lower()
     phone = str(data.get("mobile", "")).strip()
@@ -944,6 +949,9 @@ def auth_login(request):
         data = _json_body(request)
     except ValueError as error:
         return _error(str(error))
+    from . import whatsapp
+    if "otp" in data:
+        return whatsapp.verify(request, data)
     if settings.FIREBASE_AUTH_ENABLED and data.get("firebaseIdToken"):
         identity, error = _firebase_identity(data, require_verified=True)
         if error:
@@ -2025,6 +2033,11 @@ def cashfree_webhook(request):
     except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
         return _error("Invalid Cashfree webhook payload.")
     if payment_data.get("payment_status") == "SUCCESS":
+        if str(order_data.get("order_id", "")).startswith("ads_"):
+            from .ads import record
+            if not record(order_data["order_id"], payment_data):
+                return _error("Ad payment needs review.", 409)
+            return JsonResponse({"received": True})
         if str(order_data.get("order_id", "")).startswith("daily_"):
             from .daily_payments import record
             if not record(order_data["order_id"], payment_data):

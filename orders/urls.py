@@ -4,13 +4,16 @@ from .api import AuthTokenRefreshView, legacy_api
 from .streaming import restaurant_order_events
 
 
-from . import rewards, daily
+from . import rewards, daily, whatsapp, ads
 
 urlpatterns = [
+    path("restaurant/ads", legacy_api(ads.panel, ["GET", "POST"])),
+    path("customer/ad", legacy_api(ads.placement, ["POST"])),
     path("customer/daily", legacy_api(daily.daily, ["GET", "POST"])),
     path("restaurant/daily", legacy_api(daily.seller_daily, ["GET", "POST"])),
     path("customer/rewards", legacy_api(rewards.dashboard, ["GET", "POST"])),
     path("config/public", legacy_api(views.public_client_config, ["GET"])),
+    path("auth/whatsapp/send", legacy_api(whatsapp.send, ["POST"], "register")),
     path("auth/register", legacy_api(views.auth_register, ["POST"], "register")),
     path("auth/login", legacy_api(views.auth_login, ["POST"], "login")),
     path("auth/logout", legacy_api(views.auth_logout, ["POST"])),

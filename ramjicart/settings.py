@@ -293,3 +293,14 @@ if SECURITY_REDIS_URL:
         "LOCATION": SECURITY_REDIS_URL,
         "KEY_PREFIX": "ramjicart-security",
     }}
+
+ADS_CHECKOUT_ENABLED = env_bool("ADS_CHECKOUT_ENABLED", False)
+AD_RATE_PAISE = int(os.getenv("AD_RATE_PAISE", "5"))
+if not 1 <= AD_RATE_PAISE <= 100:
+    raise ValueError("AD_RATE_PAISE must be between 1 and 100")
+
+WA_TOKEN = os.getenv("WA_TOKEN", "").strip()
+WA_NUMBER_ID = os.getenv("WA_NUMBER_ID", "").strip()
+WA_LANGUAGE = os.getenv("WA_LANGUAGE", "en")
+WA_VERSION = os.getenv("WA_VERSION", "v23.0")
+WA_LOGIN = bool(WA_TOKEN and WA_NUMBER_ID and env_bool("WA_LOGIN", False))

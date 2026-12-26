@@ -25,6 +25,7 @@ class AccountProfile(models.Model):
     user = models.OneToOneField(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="account_profile"
     )
+    verified_mobile = models.CharField(max_length=10, unique=True, null=True, editable=False)
     firebase_uid = models.CharField(
         max_length=128, unique=True, null=True, blank=True, editable=False
     )
@@ -763,3 +764,53 @@ class SupportTicket(models.Model):
 
     def __str__(self):
         return f"#{self.pk} {self.subject}"
+
+class WhatsAppPolicy(models.Model):
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    enabled = models.BooleanField(default=False)
+    daily_limit = models.PositiveSmallIntegerField(default=6, validators=[MinValueValidator(1), MaxValueValidator(30)])
+
+    def __str__(self):
+        return "Customer WhatsApp login"
+
+
+class PhoneChallenge(models.Model):
+    # One row per phone. Never store raw codes or registration tickets.
+    key = models.CharField(primary_key=True, max_length=64)
+    digest = models.CharField(max_length=64, blank=True)
+    sent = models.DateTimeField(null=True, db_index=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    count = models.PositiveSmallIntegerField(default=0)
+    verified = models.BooleanField(default=False)
+
+
+class AdCampaign(models.Model):
+    shop = models.ForeignKey(Restaurant, on_delete=models.PROTECT)
+    headline = models.CharField(max_length=70)
+    house = models.BooleanField(default=False, help_text="Free fallback only. Never bills a customer.")
+    approved = models.BooleanField(default=False)
+    paused = models.BooleanField(default=False)
+    radius = models.PositiveSmallIntegerField(default=5, validators=[MinValueValidator(1), MaxValueValidator(20)])
+    budget = models.PositiveIntegerField(default=0, help_text="Prepaid budget in paise")
+    daily = models.PositiveIntegerField(default=0, help_text="Daily limit in paise")
+    rate = models.PositiveSmallIntegerField(default=5, validators=[MinValueValidator(1)])
+    spent = models.PositiveIntegerField(default=0)
+    day = models.DateField(null=True, blank=True)
+    today = models.PositiveIntegerField(default=0)
+    gateway = models.CharField(max_length=45, unique=True, null=True, blank=True)
+    payment = models.CharField(max_length=80, unique=True, null=True, blank=True)
+    created = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return self.headline
+
+
+class AdView(models.Model):
+    campaign = models.ForeignKey(AdCampaign, on_delete=models.PROTECT)
+    shop = models.ForeignKey(Restaurant, on_delete=models.PROTECT)
+    viewer = models.CharField(max_length=64)
+    day = models.DateField()
+    cost = models.PositiveSmallIntegerField()
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["viewer", "day", "shop"], name="ad_once_per_shop_day")]
