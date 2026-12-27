@@ -21,9 +21,20 @@ class PromotionTests(TestCase):
             customer_phone="0000", order_type="delivery", item_total=90, customer_total=100,
             restaurant_payout=80, commission_percentage=10, commission_amount=10,
             confirmation_code="9988", status="placed")
+        self.assertEqual(len(self.slot(page="order", orderId=str(order.pk))["ads"]), 1)
+        other = Restaurant.objects.create(owner=self.account("second"), approved=True,
+            name="Second", email="second@example.org", latitude=26, longitude=82)
+        for i in range(2):
+            AdCampaign.objects.create(shop=other, approved=True, premium=True, payment=f"paid-{i}",
+                headline="Special", radius=3, budget=1000, daily=100, rate=20)
         with patch("orders.ads.time", **{"time.return_value": 10}):
-            ticket = self.slot(page="order", orderId=str(order.pk))["ads"][0]["ticket"]
-        self.assertTrue(self.slot(ticket=ticket)["counted"])
+            offers = self.slot(page="order", orderId=str(order.pk))["ads"]
+        self.assertEqual(len(offers), 2)
+        self.assertEqual({item["id"] for item in offers}, {self.shop.pk, other.pk})
+        for item in offers:
+            self.assertTrue(self.slot(ticket=item["ticket"])["counted"])
+            self.assertFalse(self.slot(ticket=item["ticket"])["counted"])
+        self.assertEqual(sum(a.spent for a in AdCampaign.objects.filter(shop=other)), 20)
         ad.refresh_from_db()
         self.assertEqual(ad.spent, 20)
 

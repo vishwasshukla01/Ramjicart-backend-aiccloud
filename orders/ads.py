@@ -270,7 +270,7 @@ def placement(request):
             (free if ad.house else paid).setdefault((ad.shop_id, ad.advertiser_id), []).append(ad)
     # Randomize businesses first so extra campaigns don't buy more rotation slots.
     selected = []
-    limit = {"home": 1, "hero": 4, "rewards": 3, "order": 1, "single": 1}[page]
+    limit = {"home": 1, "hero": 4, "rewards": 3, "order": 2, "single": 1}[page]
     for pool in (paid, free):
         keys = list(pool)
         secrets.SystemRandom().shuffle(keys)
