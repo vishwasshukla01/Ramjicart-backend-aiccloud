@@ -8,6 +8,57 @@ from .models import Restaurant, AccountProfile, AdCampaign, AdView
 
 @override_settings(CASHFREE_ENABLED=True, ADS_CHECKOUT_ENABLED=True, AD_RATE_PAISE=5)
 class PromotionTests(TestCase):
+    @override_settings(AD_ORDER_RATE_PAISE=20)
+    def test_order_premium(self):
+        from .models import Order
+        args = dict(action="create", radius=3, budget=100, daily=10, placement="order")
+        self.assertGreaterEqual(self.panel(**args, rate=5).status_code, 400)
+        self.assertEqual(self.panel(**args, rate=20).status_code, 200)
+        ad = AdCampaign.objects.get(premium=True)
+        record(ad.gateway, self.payment)
+        self.assertEqual(self.slot(page="home", lat=26, lng=82)["ads"], [])
+        order = Order.objects.create(restaurant=self.shop, customer=self.buyer, customer_name="Buyer",
+            customer_phone="0000", order_type="delivery", item_total=90, customer_total=100,
+            restaurant_payout=80, commission_percentage=10, commission_amount=10,
+            confirmation_code="9988", status="placed")
+        with patch("orders.ads.time", **{"time.return_value": 10}):
+            ticket = self.slot(page="order", orderId=str(order.pk))["ads"][0]["ticket"]
+        self.assertTrue(self.slot(ticket=ticket)["counted"])
+        ad.refresh_from_db()
+        self.assertEqual(ad.spent, 20)
+
+    @override_settings(AD_ORDER_RATE_PAISE=20)
+    def test_hero_rate_and_continuous_view_threshold(self):
+        args = dict(action="create", radius=3, budget=100, daily=10, placement="hero")
+        self.assertEqual(self.panel(**args, rate=5).status_code, 409)
+        self.assertEqual(self.panel(**args, rate=20).status_code, 200)
+        ad = AdCampaign.objects.get(hero=True)
+        self.assertFalse(self.slot(page="hero", lat=26, lng=82)["ads"])
+        record(ad.gateway, self.payment)
+        for page in ("home", "rewards"):
+            self.assertFalse(self.slot(page=page, lat=26, lng=82)["ads"])
+        with patch("orders.ads.time") as clock:
+            clock.time.return_value = 10
+            ticket = self.slot(page="hero", lat=26, lng=82)["ads"][0]["ticket"]
+            clock.time.return_value = 10.99
+            self.assertFalse(self.slot(ticket=ticket)["counted"])
+            clock.time.return_value = 11
+            self.assertTrue(self.slot(ticket=ticket)["counted"])
+            self.assertFalse(self.slot(ticket=ticket)["counted"])
+        ad.refresh_from_db()
+        self.assertEqual(ad.spent, 20)
+        self.assertFalse(self.slot(page="hero", lat=26, lng=82)["ads"])
+
+    def test_slot_counts(self):
+        for i in range(3):
+            shop = Restaurant.objects.create(owner=self.account("owner"+str(i)), approved=True,
+                name="Shop"+str(i), email=str(i)+"@example.org", latitude=26, longitude=82)
+            AdCampaign.objects.create(shop=shop, approved=True, house=True, headline="Deal",
+                radius=3, budget=1000, daily=100, rate=5)
+        for page, n in (("home", 1), ("rewards", 3)):
+            ads = self.slot(page=page, lat=26, lng=82)["ads"]
+            self.assertEqual(len({a["shop"] for a in ads}), n)
+
     def setUp(self):
         self.client = APIClient()
         self.seller = self.account("restaurant")

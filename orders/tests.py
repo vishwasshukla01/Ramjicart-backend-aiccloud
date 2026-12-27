@@ -39,6 +39,68 @@ from ramjicart.urls import uploaded_media
 
 
 class DeliveryCartAPITests(TestCase):
+    @override_settings(CASHFREE_ENABLED=True)
+    @override_settings(CACHES={"default":{"BACKEND":"django.core.cache.backends.locmem.LocMemCache", "LOCATION":"cod-mode-tests"}})
+    def test_emergency_cod_and_safe_retry(self):
+        from .models import WebsiteControl
+        import uuid
+        self.login_customer()
+        WebsiteControl.objects.update_or_create(pk=1, defaults={"mode":"emergency"})
+        config = self.client.get("/api/config/public").json()
+        self.assertFalse(config["cashfreeEnabled"])
+        self.assertIn("daily", config["pausedFeatures"])
+        payload = self.order_payload(checkoutKey=str(uuid.uuid4()), expectOnline=True)
+        path = "/api/customer/orders"
+        self.assertEqual(self.client.post(path, payload, format="json").status_code, 409)
+        payload["expectOnline"] = False
+        result = self.client.post(path, payload, format="json")
+        self.assertEqual(result.status_code, 201, result.content)
+        self.assertFalse(result.json()["paymentRequired"])
+        order = Order.objects.get(pk=result.json()["orderId"])
+        self.assertEqual(order.gateway_payment_status, "not_required")
+        detail = self.client.get(path + "/" + str(order.pk)).json()
+        self.assertEqual(detail["collectAmount"], float(order.customer_total))
+        WebsiteControl.objects.filter(pk=1).update(mode="normal")
+        replay = self.client.post(path, payload, format="json")
+        self.assertEqual(replay.json()["orderId"], str(order.pk))
+        self.assertEqual(Order.objects.filter(customer=self.customer).count(), 1)
+
+    def test_lite_and_manual_pauses(self):
+        from .models import WebsiteControl
+        self.login_customer()
+        WebsiteControl.objects.update_or_create(pk=1, defaults={"mode":"lite", "pause_daily":True})
+        self.assertEqual(self.client.get("/api/customer/rewards").status_code, 409)
+        self.assertEqual(self.client.post("/api/customer/ad", {}, format="json").json()["ads"], [])
+        self.assertEqual(self.client.post("/api/customer/daily", {"action":"subscribe"}, format="json").status_code, 409)
+        self.assertEqual(self.client.post("/api/customer/checkout/quote", self.order_payload(), format="json").status_code, 200)
+
+    def test_owner_control_permissions(self):
+        from .models import WebsiteControl
+        from django.contrib import admin
+        from types import SimpleNamespace
+        panel = admin.site._registry[WebsiteControl]
+        self.assertFalse(panel.has_change_permission(SimpleNamespace(user=self.customer)))
+        self.assertTrue(panel.has_change_permission(SimpleNamespace(user=SimpleNamespace(is_superuser=True))))
+        self.assertEqual(reverse("admin:orders_websitecontrol_change", args=[1]), "/admin/orders/websitecontrol/1/change/")
+
+    def test_feature_recovery(self):
+        from .models import WebsiteControl, WebsiteEvent
+        from .views import website_state, feature_result
+        from types import SimpleNamespace
+        WebsiteControl.objects.update_or_create(pk=1, defaults={"mode":"auto"})
+        for _ in range(3):
+            request = SimpleNamespace()
+            website_state(request)
+            feature_result(request, "payment", True)
+        self.assertIn("payment", website_state(SimpleNamespace())["pausedFeatures"])
+        WebsiteControl.objects.filter(pk=1).update(health={"payment":{"until":1}})
+        for _ in range(3):
+            request = SimpleNamespace()
+            self.assertNotIn("payment", website_state(request)["pausedFeatures"])
+            feature_result(request, "payment", False)
+        self.assertEqual(WebsiteControl.objects.get(pk=1).health, {})
+        self.assertEqual(WebsiteEvent.objects.filter(feature="payment").count(), 2)
+
     def test_menu_queries_do_not_grow_per_product(self):
         import json
         from .views import foods, popular_foods
@@ -167,12 +229,27 @@ class DeliveryCartAPITests(TestCase):
             order_id = result["orderId"]
             if kind == "pickup":
                 self.assertEqual(Order.objects.get(pk=order_id).delivery_address, "")
+            revision = call(shop, "get", "restaurant/orders?revision=")["revision"]
+            same = call(shop, "get", "restaurant/orders?revision=" + revision)
+            self.assertTrue(same["unchanged"])
+            self.assertNotIn("orders", same)
+            tracking = call(self.client, "get", "customer/orders/" + order_id + "?tracking=1")
+            self.assertNotIn("items", tracking)
+            self.assertEqual(tracking["id"], order_id)
             path = "restaurant/orders/" + order_id
             trip = "delivery/orders/" + order_id
             code = {"confirmationCode":result["confirmationCode"]}
             for status in ("confirmed", "preparing", "ready"):
                 call(shop, "put", path, {"status":status})
+            changed = call(shop, "get", "restaurant/orders?revision=" + revision)
+            self.assertNotEqual(revision, changed["revision"])
+            self.assertTrue(changed["orders"])
             offers = call(driver, "get", "delivery/orders/available")["orders"]
+            live = call(driver, "get", "delivery/dashboard?live=1&summary=1")
+            self.assertEqual(live["available"]["orders"], offers)
+            self.assertEqual(live["summary"], call(driver, "get", "delivery/dashboard"))
+            self.assertNotIn("summary", call(driver, "get", "delivery/dashboard?live=1"))
+            call(self.client, "get", "delivery/dashboard?live=1", expected=403)
             self.assertEqual([o["id"] for o in offers], [order_id] if kind == "delivery" else [])
             if kind == "pickup":
                 call(driver, "put", trip + "/accept", {}, 400)
@@ -180,6 +257,9 @@ class DeliveryCartAPITests(TestCase):
             else:
                 call(shop, "post", path + "/confirm-pickup", code, 400)
                 call(driver, "put", trip + "/accept", {})
+                live = call(driver, "get", "delivery/dashboard?live=1")
+                self.assertEqual(live["current"]["orders"][0]["id"], order_id)
+                self.assertEqual(live["available"]["orders"], [])
                 for status in ("PICKED_UP", "ON_THE_WAY"):
                     call(driver, "put", trip + "/status", {"status":status})
                 call(driver, "post", trip + "/complete", code)

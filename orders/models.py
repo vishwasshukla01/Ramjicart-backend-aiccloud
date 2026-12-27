@@ -784,8 +784,27 @@ class PhoneChallenge(models.Model):
     verified = models.BooleanField(default=False)
 
 
+class Advertiser(models.Model):
+    owner = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    name = models.CharField(max_length=80)
+    phone = models.CharField(max_length=10)
+    logo = models.FileField(upload_to="advertiser-logos/", blank=True)
+    website = models.URLField(max_length=300)
+    locality = models.CharField(max_length=100)
+    latitude = models.DecimalField(max_digits=9, decimal_places=6)
+    longitude = models.DecimalField(max_digits=9, decimal_places=6)
+    active = models.BooleanField(default=True)
+    created = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return self.name
+
+
 class AdCampaign(models.Model):
-    shop = models.ForeignKey(Restaurant, on_delete=models.PROTECT)
+    hero = models.BooleanField(default=False, editable=False)
+    premium = models.BooleanField(default=False, editable=False)
+    shop = models.ForeignKey(Restaurant, null=True, blank=True, on_delete=models.PROTECT)
+    advertiser = models.ForeignKey(Advertiser, null=True, blank=True, on_delete=models.PROTECT)
     headline = models.CharField(max_length=70)
     house = models.BooleanField(default=False, help_text="Free fallback only. Never bills a customer.")
     approved = models.BooleanField(default=False)
@@ -801,16 +820,58 @@ class AdCampaign(models.Model):
     payment = models.CharField(max_length=80, unique=True, null=True, blank=True)
     created = models.DateTimeField(auto_now_add=True)
 
+    class Meta:
+        constraints = [models.CheckConstraint(
+            condition=(models.Q(shop__isnull=False, advertiser__isnull=True) |
+                       models.Q(shop__isnull=True, advertiser__isnull=False, house=False)),
+            name="one_campaign_owner")]
+
     def __str__(self):
         return self.headline
 
 
 class AdView(models.Model):
     campaign = models.ForeignKey(AdCampaign, on_delete=models.PROTECT)
-    shop = models.ForeignKey(Restaurant, on_delete=models.PROTECT)
+    shop = models.ForeignKey(Restaurant, null=True, blank=True, on_delete=models.PROTECT)
+    advertiser = models.ForeignKey(Advertiser, null=True, blank=True, on_delete=models.PROTECT)
     viewer = models.CharField(max_length=64)
     day = models.DateField()
     cost = models.PositiveSmallIntegerField()
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["viewer", "day", "shop"], name="ad_once_per_shop_day")]
+        constraints = [models.UniqueConstraint(fields=["viewer", "day", "shop"], name="ad_once_per_shop_day"),
+                       models.UniqueConstraint(fields=["viewer", "day", "advertiser"], name="ad_once_per_business_day")]
+
+
+class WebsiteControl(models.Model):
+    """Single owner-controlled policy. Health state is updated under a row lock."""
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    mode = models.CharField(max_length=12, default="normal", choices=[
+        ("normal", "Normal"), ("lite", "Lite"), ("emergency", "Emergency - COD only"),
+        ("auto", "Automatic recovery"),
+    ])
+    pause_ads = models.BooleanField(default=False)
+    pause_rewards = models.BooleanField(default=False)
+    pause_daily = models.BooleanField(default=False, verbose_name="Pause new Daily bookings")
+    pause_payment = models.BooleanField(default=False, verbose_name="Pause new online payments")
+    pause_whatsapp = models.BooleanField(default=False, verbose_name="Pause new WhatsApp codes")
+    health = models.JSONField(default=dict, editable=False)
+
+    class Meta:
+        verbose_name_plural = "Website control"
+
+    def __str__(self):
+        return "Ramjicart - " + self.get_mode_display()
+
+
+class WebsiteEvent(models.Model):
+    created = models.DateTimeField(auto_now_add=True)
+    feature = models.CharField(max_length=32)
+    reason = models.CharField(max_length=180)
+
+    class Meta:
+        ordering = ["-created"]
+        verbose_name_plural = "Website control history"
+
+    def __str__(self):
+        return f"{self.feature} - {self.reason}"

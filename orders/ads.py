@@ -1,5 +1,10 @@
 """Restaurant promotions. Money is stored in integer paise."""
+from datetime import timedelta
 import math
+import re
+from urllib.parse import urlsplit
+from django.core.exceptions import ValidationError
+from django.core.validators import URLValidator
 import secrets
 import time
 from decimal import Decimal
@@ -14,7 +19,7 @@ from django.utils import timezone
 from django.utils.crypto import salted_hmac
 
 from . import views
-from .models import AdCampaign, AdView
+from .models import AdCampaign, AdView, Advertiser, Order
 
 
 def reply(**data):
@@ -50,7 +55,7 @@ def checkout(request, ad, verify):
         return reply(paid=True)
     if not ad.approved and not verify:
         return views._error("This promotion is disabled.", 403)
-    shop = ad.shop
+    shop = ad.advertiser or ad.shop
     path = "/orders/" + ad.gateway
     api = views._cashfree_api
     try:
@@ -58,7 +63,7 @@ def checkout(request, ad, verify):
             order = api("GET", path)
         else:
             payload = dict(order_id=ad.gateway, order_currency="INR", order_amount=ad.budget // 100,
-                           customer_details=dict(customer_id=f"shop_{shop.pk}", customer_phone=shop.phone,
+                           customer_details=dict(customer_id=(f"biz_{shop.pk}" if ad.advertiser_id else f"shop_{shop.pk}"), customer_phone=shop.phone,
                                                  customer_email=request.user.email),
                            order_meta=dict(return_url=f"https://ramjicart.in/ads.html?verify={ad.pk}",
                                            notify_url=settings.CASHFREE_WEBHOOK_URL or
@@ -85,31 +90,94 @@ def checkout(request, ad, verify):
     return views._error("Payment session unavailable. Contact support.", 409)
 
 
+def advertiser_panel(request):
+    profile = views._account_profile(request)
+    if profile and profile.role == "restaurant":
+        return panel(request)
+    error = views._require_role(request, "customer")
+    if error:
+        return error
+    if not profile.approved or not request.user.is_active:
+        return views._error("Account disabled.", 403)
+    business = Advertiser.objects.filter(owner=request.user).first()
+    if not business:
+        if request.method == "GET":
+            return reply(register=True, phone=profile.verified_mobile or profile.phone)
+        if request.POST.get("action") != "register":
+            return views._error("Create a business profile first.", 409)
+        try:
+            business = new_business(request)
+        except (ValidationError, ValueError, KeyError, ArithmeticError, IntegrityError):
+            return views._error("Check your business details, location and HTTPS website.")
+    elif request.method == "POST" and request.content_type == "multipart/form-data":
+        return views._error("A business already exists.", 409)
+    if not business.active:
+        return views._error("Promotions for this business have been disabled.", 403)
+    return campaigns(request, business, True)
+
+
+def new_business(request):
+    data = request.POST
+    url = data["website"].strip()
+    URLValidator(schemes=["https"])(url)
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if (not url.startswith("https://") or "@" in parts.netloc or "\\" in url
+            or not re.fullmatch(r"[a-z0-9.-]+[.][a-z]{2,}", host)
+            or host.endswith((".local", ".internal", ".localhost"))):
+        raise ValueError
+    lat, lng = Decimal(data["latitude"]), Decimal(data["longitude"])
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180) or not re.fullmatch(r"[6-9][0-9]{9}", data["phone"]):
+        raise ValueError
+    business = Advertiser(owner=request.user, name=data["name"].strip(), phone=data["phone"],
+                          locality=data["locality"].strip(), website=url,
+                          latitude=lat.quantize(Decimal("0.000001")), longitude=lng.quantize(Decimal("0.000001")))
+    business.full_clean()
+    upload = request.FILES.get("logo")
+    if upload:
+        if upload.size > 2*1024*1024:
+            raise ValueError
+        business.logo = views.compress_upload(upload, max_dimension=640)
+        if not business.logo:
+            raise ValueError
+    business.save()
+    return business
+
+
 def panel(request):
     shop, error = views._restaurant_for_request(request)
     if error:
         return error
-    rows = AdCampaign.objects.filter(shop=shop, house=False)
+    return campaigns(request, shop, False)
+
+
+def campaigns(request, shop, independent):
+    owner = {"advertiser": shop} if independent else {"shop": shop}
+    rows = AdCampaign.objects.filter(**owner, house=False)
     rate = getattr(settings, "AD_RATE_PAISE", 5)
-    if request.method == "POST":
+    if request.method == "POST" and request.content_type != "multipart/form-data":
         try:
             data = views._json_body(request)
             action = data["action"]
             if action == "create":
-                title = {"menu": "Explore our menu", "popular": "Discover our favourites",
+                title = data["headline"].strip() if independent else {"menu": "Explore our menu", "popular": "Discover our favourites",
                          "local": "Order from a local kitchen"}[data.get("creative", "menu")]
                 budget, daily, radius = (int(str(data[k])) for k in ("budget", "daily", "radius"))
                 if not (1 <= daily <= budget <= 10000 and 1 <= radius <= 20 and 1 <= len(title) <= 70):
                     raise ValueError
                 if shop.latitude is None or shop.longitude is None:
                     return views._error("Save your shop location first.")
-                if data.get("rate") != rate:
+                placement = data.get("placement", "standard")
+                if placement not in ("standard", "order", "hero"):
+                    raise ValueError
+                price = settings.AD_ORDER_RATE_PAISE if placement in ("order", "hero") else rate
+                if data.get("rate") != price:
                     return views._error("Price changed. Refresh first.", 409)
-                limit = int(str(data.get("viewLimit", daily * 100 // rate)))
-                if not 1 <= limit <= daily * 100 // rate:
+                limit = int(str(data.get("viewLimit", daily * 100 // price)))
+                if not 1 <= limit <= daily * 100 // price:
                     return views._error("Choose a viewer limit within your daily budget.")
-                rows.create(shop=shop, approved=True, headline=title, radius=radius, budget=budget*100, daily=limit*rate,
-                            rate=rate, gateway="ads_" + secrets.token_hex(14))
+                rows.create(**owner, approved=True, headline=title, radius=radius, budget=budget*100, daily=limit*price, premium=placement != "standard", hero=placement == "hero",
+                            rate=price, gateway="ads_" + secrets.token_hex(14))
             else:
                 ad = rows.get(pk=int(data["id"]))
                 if action in ("pay", "verify"):
@@ -125,8 +193,9 @@ def panel(request):
                     rows.filter(pk=ad.pk).update(paused=action == "pause")
         except (AdCampaign.DoesNotExist, ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return views._error("Invalid campaign or settings.")
-    return reply(shop=shop.name, rate=rate, enabled=settings.CASHFREE_ENABLED and settings.ADS_CHECKOUT_ENABLED,
-                 campaigns=[dict(id=a.pk, headline=a.headline, radius=a.radius, paid=bool(a.payment),
+    return reply(shop=shop.name, independent=independent, rate=rate, orderRate=settings.AD_ORDER_RATE_PAISE,
+                 website=shop.website if independent else "", enabled=settings.CASHFREE_ENABLED and settings.ADS_CHECKOUT_ENABLED,
+                 campaigns=[dict(id=a.pk, premium=a.premium, hero=a.hero, headline=a.headline, radius=a.radius, paid=bool(a.payment),
                                  approved=a.approved, paused=a.paused, budget=a.budget, spent=a.spent,
                                  todayViews=a.today // a.rate if a.day == timezone.localdate() else 0,
                                  daily=a.daily, rate=a.rate, views=a.spent // a.rate)
@@ -134,8 +203,13 @@ def panel(request):
 
 
 def eligible(ad, lat, lon, day):
-    shop = ad.shop
-    if not (ad.approved and not ad.paused and shop.approved and shop.accepting_orders):
+    shop = ad.advertiser or ad.shop
+    if not ad.approved or ad.paused:
+        return False
+    if ad.advertiser_id:
+        if not shop.active:
+            return False
+    elif not (shop.approved and shop.accepting_orders):
         return False
     if shop.latitude is None or shop.longitude is None:
         return False
@@ -156,42 +230,91 @@ def placement(request):
     try:
         data = views._json_body(request)
         if "ticket" in data:
-            return count_view(data["ticket"], viewer, day)
-        lat, lon = float(data["lat"]), float(data["lng"])
+            return count_view(data["ticket"], request.user, viewer, day)
+        page = data.get("page", "single")
+        order_id = None
+        if page == "order":
+            order_id = str(data["orderId"])
+            order = confirmed_order(request.user, order_id)
+            if not order:
+                return reply(ads=[])
+            prefix = "delivery_" if order["delivery_latitude"] is not None else "restaurant__"
+            if order[prefix+"latitude"] is None or order[prefix+"longitude"] is None:
+                return reply(ads=[])
+            lat, lon = float(order[prefix+"latitude"]), float(order[prefix+"longitude"])
+        elif page in ("home", "hero", "rewards", "single"):
+            lat, lon = float(data["lat"]), float(data["lng"])
+        else:
+            raise ValueError
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             raise ValueError
-    except (KeyError, ValueError, TypeError, OverflowError, signing.BadSignature, AttributeError):
+    except (KeyError, ValueError, TypeError, OverflowError, ValidationError, signing.BadSignature, AttributeError):
         return views._error("Invalid or expired placement.")
-    seen = AdView.objects.filter(viewer=viewer, day=day, cost__gt=0).values("shop_id")
-    candidates = AdCampaign.objects.select_related("shop").filter(
-        approved=True, paused=False, shop__approved=True, shop__accepting_orders=True,
-        shop__latitude__range=(lat-.19, lat+.19)).filter(Q(house=True) | ~Q(shop_id__in=seen))
+    seen = AdView.objects.filter(viewer=viewer, day=day, cost__gt=0)
+    nearby = (lat-.19, lat+.19)
+    restaurants = Q(shop__approved=True, shop__accepting_orders=True, shop__latitude__range=nearby)
+    businesses = Q(advertiser__active=True, advertiser__owner__is_active=True,
+                   advertiser__latitude__range=nearby)
+    candidates = AdCampaign.objects.select_related("shop", "advertiser").filter(
+        restaurants | businesses, approved=True, paused=False
+    ).exclude(advertiser__owner=request.user).exclude(shop__owner=request.user).filter(
+        Q(house=True) | (~Q(shop_id__in=seen.filter(shop__isnull=False).values("shop_id")) &
+                         ~Q(advertiser_id__in=seen.filter(advertiser__isnull=False).values("advertiser_id"))))
+    if page == "hero":
+        candidates = candidates.filter(hero=True, premium=True, house=False)
+    else:
+        candidates = candidates.filter(hero=False).filter(Q(house=True) | Q(premium=page == "order"))
     paid, free = {}, {}
     for ad in candidates:
         if eligible(ad, lat, lon, day):
-            (free if ad.house else paid).setdefault(ad.shop_id, []).append(ad)
-    pool = paid or free
-    if not pool:
-        return reply(ad=None)
-    ad = secrets.choice(secrets.choice(list(pool.values())))
-    ticket = signing.dumps([ad.pk, viewer, lat, lon, day.isoformat(), time.time()], salt="homepage-ad")
-    return reply(ad=dict(shop=ad.shop.name, id=ad.shop_id, headline=ad.headline,
-                         image=views._restaurant_logo_url(ad.shop), ticket=ticket, house=ad.house))
+            (free if ad.house else paid).setdefault((ad.shop_id, ad.advertiser_id), []).append(ad)
+    # Randomize businesses first so extra campaigns don't buy more rotation slots.
+    selected = []
+    limit = {"home": 1, "hero": 4, "rewards": 3, "order": 1, "single": 1}[page]
+    for pool in (paid, free):
+        keys = list(pool)
+        secrets.SystemRandom().shuffle(keys)
+        for key in keys:
+            if len(selected) >= limit:
+                break
+            if pool is free and key in paid:
+                continue
+            ad = secrets.choice(pool[key])
+            business = ad.advertiser or ad.shop
+            ticket = signing.dumps([ad.pk, viewer, lat, lon, day.isoformat(), time.time(), order_id, page],
+                                   salt="placement-v2") if not ad.house else ""
+            selected.append(dict(shop=business.name, website=ad.advertiser.website if ad.advertiser_id else "",
+                                 id=ad.shop_id, headline=ad.headline, ticket=ticket, house=ad.house,
+                                 image=request.build_absolute_uri(business.logo.url) if business.logo else ""))
+    if page == "single":
+        return reply(ad=selected[0] if selected else None)
+    return reply(ads=selected)
 
 
-def count_view(ticket, viewer, day):
-    pk, owner, lat, lon, date, issued = signing.loads(ticket, salt="homepage-ad", max_age=300)
-    if owner != viewer or date != day.isoformat() or time.time()-issued < 2:
+def confirmed_order(user, order_id):
+    return Order.objects.filter(pk=order_id, customer=user,
+        gateway_payment_status__in=["success", "not_required"],
+        created_at__gte=timezone.now()-timedelta(minutes=30)
+    ).exclude(status__in=["cancelled", "payment_failed", "payment_pending"]).values(
+        "delivery_latitude", "delivery_longitude", "restaurant__latitude", "restaurant__longitude").first()
+
+
+def count_view(ticket, user, viewer, day):
+    pk, owner, lat, lon, date, issued, order_id, page = signing.loads(ticket, salt="placement-v2", max_age=300)
+    if order_id and not confirmed_order(user, order_id):
+        return reply(counted=False)
+    if owner != viewer or date != day.isoformat() or time.time()-issued < 1:
         return reply(counted=False)
     try:
         with transaction.atomic():
-            ad = AdCampaign.objects.select_for_update().select_related("shop").filter(pk=pk).first()
-            if not ad or not eligible(ad, lat, lon, day):
+            ad = AdCampaign.objects.select_for_update(of=("self",)).select_related("shop", "advertiser").filter(pk=pk).first()
+            if not ad or ad.hero != (page == "hero") or ad.premium != (bool(order_id) or page == "hero") or not eligible(ad, lat, lon, day):
                 return reply(counted=False)
             cost = 0 if ad.house else ad.rate
             if ad.house:
                 return reply(counted=False)
-            AdView.objects.create(viewer=viewer, day=day, shop=ad.shop, campaign=ad, cost=cost)
+            AdView.objects.create(viewer=viewer, day=day, shop_id=ad.shop_id,
+                                  advertiser_id=ad.advertiser_id, campaign=ad, cost=cost)
             ad.today = (ad.today if ad.day == day else 0) + cost
             ad.day = day
             ad.spent += cost

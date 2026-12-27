@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
 from django.db import transaction
-from django.test import RequestFactory, TransactionTestCase
+from django.test import AsyncRequestFactory, RequestFactory, TransactionTestCase
 from rest_framework_simplejwt.tokens import AccessToken
 
 from .models import AccountProfile, Order, Restaurant
@@ -150,14 +150,55 @@ class RestaurantOrderStreamTests(TransactionTestCase):
             email="stream-kitchen@example.test",
             approved=True,
         )
-        self.request_factory = RequestFactory()
+        self.request_factory = AsyncRequestFactory()
 
     def authorized_request(self, user):
         token = AccessToken.for_user(user)
         return self.request_factory.get(
             "/api/restaurant/orders/events",
-            HTTP_AUTHORIZATION=f"Bearer {token}",
+            headers={"Authorization": f"Bearer {token}"},
         )
+
+    def test_shared_stream_initial_sync_and_disconnect(self):
+        from .streaming import _refresh_frames
+        from contextlib import aclosing
+
+        async def run():
+            closed = asyncio.Event()
+            class Listener:
+                async def notifies(self):
+                    await asyncio.Event().wait()
+                    yield None
+
+                async def close(self):
+                    closed.set()
+
+            with patch("orders.streaming._open_postgres_listener", new=AsyncMock(return_value=Listener())), \
+                    patch("orders.streaming._subscriptions", return_value=({("customer","test")}, time.time()+60, None)):
+                async with aclosing(_refresh_frames(None, "customer", "test", {("customer","test")}, time.time()+60)) as stream:
+                    self.assertIn(b"connected", await anext(stream))
+                    self.assertIn(b"event: refresh", await asyncio.wait_for(anext(stream), 2))
+                await asyncio.wait_for(closed.wait(), 2)
+
+        async_to_sync(run)()
+
+    def test_refresh_permissions_and_isolation(self):
+        from .streaming import RefreshHub, refresh_events
+        import uuid
+        for user, role, status in [(self.owner, "delivery", 403), (self.customer, "restaurant", 403),
+                                   (self.customer, "customer", 404)]:
+            response = async_to_sync(refresh_events)(self.authorized_request(user), role, uuid.uuid4())
+            self.assertEqual(response.status_code, status)
+        hub = RefreshHub()
+        customer, other, driver = (asyncio.Queue(1) for _ in range(3))
+        hub.clients = {customer:{("customer","one")}, other:{("customer","two")}, driver:{("delivery",123)}}
+        hub.publish({"order_id":"one"})
+        hub.publish({"order_id":"one"})
+        self.assertEqual(customer.qsize(), 1)
+        self.assertTrue(driver.empty())
+        hub.publish({"driver":123})
+        self.assertFalse(driver.empty())
+        self.assertTrue(other.empty())
 
     def test_stream_authentication_is_scoped_to_approved_restaurant_owner(self):
         restaurant_id, token_expiration, error = _resolve_restaurant_request(
@@ -180,6 +221,14 @@ class RestaurantOrderStreamTests(TransactionTestCase):
         self.assertIsNone(restaurant_id)
         self.assertIsNone(token_expiration)
         self.assertEqual(error.status_code, 401)
+
+    @patch("orders.streaming._open_postgres_listener", new_callable=AsyncMock)
+    def test_sync_worker_uses_polling_without_opening_listener(self, listener):
+        request = RequestFactory().get("/api/restaurant/orders/events",
+            HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.owner)}")
+        response = async_to_sync(restaurant_order_events)(request)
+        self.assertTrue(json.loads(response.content)["pollOnly"])
+        listener.assert_not_awaited()
 
     def test_non_postgres_database_returns_actionable_unavailable_response(self):
         request = self.authorized_request(self.owner)

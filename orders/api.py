@@ -33,7 +33,8 @@ class LegacyAPIView(APIView):
     def _invoke(self, request, *args, **kwargs):
         django_request = request._request
         django_request._dont_enforce_csrf_checks = True
-        response = self.handler(django_request, *args, **kwargs)
+        from .views import controlled_request
+        response = controlled_request(django_request, self.handler, *args, **kwargs)
         if not isinstance(response, HttpResponse):
             return response
         if response.get("Content-Type", "").startswith("application/json"):

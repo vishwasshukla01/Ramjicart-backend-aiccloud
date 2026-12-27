@@ -1,8 +1,10 @@
-# Restaurant order SSE deployment
+# Live order updates
 
 The restaurant order stream uses Django ASGI and PostgreSQL `LISTEN/NOTIFY`.
-No schema migration is required. Each connected restaurant dashboard uses one
-dedicated PostgreSQL session; use a direct PostgreSQL connection or a
+Run the application migrations through 0042 first. The current browser pages use
+one shared LISTEN session per active ASGI event loop for customer, restaurant
+and delivery refresh hints. The older restaurant /events endpoint retains a
+dedicated session per legacy client. Use a direct PostgreSQL connection or a
 session-pooled connection. Transaction-pooling PgBouncer endpoints cannot
 support `LISTEN`.
 
@@ -49,17 +51,20 @@ uvicorn ramjicart.asgi:application \
 
 Keep the production `DATABASE`/`DATABASE_URL` pointed at PostgreSQL. The
 database role needs its existing database connection permission. Ensure
-PostgreSQL and any session pooler allow one additional persistent connection
-per open restaurant dashboard.
+PostgreSQL and any session pooler have capacity for listeners, normal ORM work
+and any legacy dashboard sessions. Retain the working WSGI service for rollback.
+If the existing site uses a Unix socket, align the proxy target and application
+bind. A separate ASGI process can handle just the stream paths below.
+Measure memory and connection use on staging before deciding worker counts.
 
 ## Nginx
 
-Add this exact-match location inside the existing HTTPS `server` block, before
+Add this stream location inside the existing HTTPS `server` block, before
 any broader `/api/` location:
 
 ```nginx
-location = /api/restaurant/orders/events {
-    proxy_pass http://127.0.0.1:8000/api/restaurant/orders/events;
+location ~ ^/api/(restaurant/orders/(events|updates)|delivery/orders/events|customer/orders/[0-9a-fA-F-]+/events)$ {
+    proxy_pass http://127.0.0.1:8000;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
     proxy_set_header Authorization $http_authorization;
@@ -84,7 +89,8 @@ Use the SSE-specific handler before the existing catch-all reverse proxy:
 
 ```caddyfile
 example.com {
-    handle /api/restaurant/orders/events {
+    @events path /api/restaurant/orders/events /api/restaurant/orders/updates /api/customer/orders/*/events /api/delivery/orders/events
+    handle @events {
         reverse_proxy 127.0.0.1:8000 {
             flush_interval -1
         }
@@ -106,3 +112,11 @@ Run `python manage.py check`, confirm the stream response has
 Open two restaurant accounts and confirm an order event appears only in the
 owning restaurant panel. An order using Cashfree must not appear until Cashfree
 confirms payment. No live verification or deployment was performed locally.
+
+A WSGI request returns pollOnly and keeps timed updates active. Check that the
+browser receives a heartbeat within 15 seconds on ASGI. Preserve cookies, Origin
+and X-Requested-With at the proxy. Never put access tokens in stream URLs.
+Break the stream on staging and confirm that customer tracking and partner lists
+resume polling. Reconnect and compare a customer order status, an incoming offer
+and the restaurant alert against the database. Keep the initial payment check
+and webhook path on the regular API. The stream carries refresh hints only.

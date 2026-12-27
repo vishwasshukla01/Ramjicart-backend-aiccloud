@@ -295,6 +295,9 @@ if SECURITY_REDIS_URL:
     }}
 
 ADS_CHECKOUT_ENABLED = env_bool("ADS_CHECKOUT_ENABLED", False)
+AD_ORDER_RATE_PAISE = int(os.getenv("AD_ORDER_RATE_PAISE", "20"))
+if not 1 <= AD_ORDER_RATE_PAISE <= 100:
+    raise ValueError("AD_ORDER_RATE_PAISE must be between 1 and 100")
 AD_RATE_PAISE = int(os.getenv("AD_RATE_PAISE", "5"))
 if not 1 <= AD_RATE_PAISE <= 100:
     raise ValueError("AD_RATE_PAISE must be between 1 and 100")

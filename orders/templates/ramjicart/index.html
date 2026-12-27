@@ -24,6 +24,12 @@
 </style>
 {% endblock %}
 {% block content %}
+{% if request.user.is_superuser %}
+<div class="rc-period">
+<a href="{% url 'admin:orders_websitecontrol_change' 1 %}">Website control</a>
+<a href="{% url 'admin:orders_websiteevent_changelist' %}">Mode &amp; recovery history</a>
+</div>
+{% endif %}
 <div class="rc-period">
 {% if perms.orders.view_operations %}<a href="{% url 'company' %}">Company operations</a>{% endif %}
 {% if perms.orders.view_supportticket %}<a href="{% url 'admin:orders_supportticket_changelist' %}">Complaints</a>{% endif %}

@@ -20,6 +20,17 @@ def health(_request):
     return JsonResponse({"status": "ok"})
 
 
+@require_safe
+def readiness(request):
+    from django.db import DatabaseError
+    from orders.models import WebsiteControl
+    try:
+        ready = WebsiteControl.objects.filter(pk=1).exists()
+    except DatabaseError:
+        ready = False
+    return JsonResponse({"ready": ready}, status=200 if ready else 503, headers={"Cache-Control":"no-store"})
+
+
 def api_unknown(_request, unmatched):
     return JsonResponse({"detail": "Not found."}, status=404)
 
@@ -94,6 +105,7 @@ urlpatterns = [
     path("api/", include("orders.urls")),
     path("api/<path:unmatched>", api_unknown),
     path("", health, name="health"),
+    path("ready/", readiness, name="readiness"),
 ]
 
 handler404 = "ramjicart.urls.api_not_found"

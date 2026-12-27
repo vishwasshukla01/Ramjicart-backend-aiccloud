@@ -452,14 +452,33 @@ class WhatsAppPolicyAdmin(admin.ModelAdmin):
         return super().has_add_permission(request) and not WhatsAppPolicy.objects.exists()
 
 
-from .models import AdCampaign
+from .models import AdCampaign, Advertiser
+
+
+@admin.register(Advertiser)
+class AdvertiserAdmin(admin.ModelAdmin):
+    list_display = ("name", "locality", "owner", "active", "created")
+    search_fields = ("name", "owner__email")
+    list_filter = ("active",)
+    readonly_fields = ("owner", "name", "phone", "website", "logo", "locality", "latitude", "longitude", "created")
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+    has_view_permission = has_change_permission
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(AdCampaign)
 class CampaignAdmin(admin.ModelAdmin):
-    list_display = ("headline", "shop", "house", "approved", "paused", "budget", "spent", "payment")
+    list_display = ("headline", "shop", "advertiser", "premium", "hero", "house", "approved", "paused", "budget", "spent", "payment")
     list_filter = ("house", "approved", "paused")
-    fields = ("shop", "headline", "radius", "house", "approved", "paused", "budget", "daily",
+    fields = ("shop", "advertiser", "headline", "radius", "house", "approved", "paused", "budget", "daily",
               "rate", "spent", "payment", "gateway")
     def has_module_permission(self, request):
         return request.user.is_superuser
@@ -485,3 +504,55 @@ class CampaignAdmin(admin.ModelAdmin):
             super().save_model(request, obj, form, change)
         elif form.changed_data:
             obj.save(update_fields=form.changed_data)
+
+
+from .models import WebsiteControl, WebsiteEvent
+from .views import website_state
+
+
+class OwnerControls(admin.ModelAdmin):
+    def has_module_permission(self, request):
+        return request.user.is_superuser
+
+    def has_view_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def has_add_permission(self, request):
+        return False
+
+
+@admin.register(WebsiteControl)
+class WebsiteControlAdmin(OwnerControls):
+    list_display = ("__str__", "pause_ads", "pause_rewards", "pause_daily", "pause_payment", "pause_whatsapp")
+    readonly_fields = ("live_status", "health")
+    fields = ("mode", "live_status", "pause_ads", "pause_rewards", "pause_daily", "pause_payment", "pause_whatsapp", "health")
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+    @admin.display(description="Current website")
+    def live_status(self, obj):
+        from types import SimpleNamespace
+        state = website_state(SimpleNamespace())
+        return state["siteMode"] + " | Paused: " + (", ".join(state["pausedFeatures"]) or "none")
+
+    def save_model(self, request, obj, form, change):
+        fields = list(form.changed_data)
+        if "mode" in fields:
+            obj.health = {}
+            fields.append("health")
+        if fields:
+            obj.save(update_fields=fields)
+            WebsiteEvent.objects.create(feature="owner", reason=f"Mode {obj.mode}. Updated " + ", ".join(form.changed_data))
+
+
+@admin.register(WebsiteEvent)
+class WebsiteEventAdmin(OwnerControls):
+    list_display = ("created", "feature", "reason")
+    list_filter = ("feature",)

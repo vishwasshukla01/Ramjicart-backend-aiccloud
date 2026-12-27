@@ -1,12 +1,16 @@
 from django.urls import path
 from . import views
 from .api import AuthTokenRefreshView, legacy_api
-from .streaming import restaurant_order_events
+from .streaming import restaurant_order_events, refresh_events
 
 
 from . import rewards, daily, whatsapp, ads
 
 urlpatterns = [
+    path("customer/orders/<uuid:order_id>/events", refresh_events, {"role":"customer"}),
+    path("delivery/orders/events", refresh_events, {"role":"delivery"}),
+    path("restaurant/orders/updates", refresh_events, {"role":"restaurant"}),
+    path("advertiser/panel", legacy_api(ads.advertiser_panel, ["GET", "POST"])),
     path("restaurant/ads", legacy_api(ads.panel, ["GET", "POST"])),
     path("customer/ad", legacy_api(ads.placement, ["POST"])),
     path("customer/daily", legacy_api(daily.daily, ["GET", "POST"])),

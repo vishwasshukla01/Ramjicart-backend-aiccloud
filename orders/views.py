@@ -151,11 +151,12 @@ class CashfreeAPIError(RuntimeError):
 @require_GET
 def public_client_config(_request):
     from .whatsapp import policy
-    return JsonResponse(
+    response = JsonResponse(
         {
             "googleMapsApiKey": settings.GOOGLE_MAPS_API_KEY,
             "googleMapsMapId": settings.GOOGLE_MAPS_MAP_ID,
-            "whatsappLogin": bool(policy()),
+            **website_state(_request),
+            "whatsappLogin": "whatsapp" not in website_state(_request)["pausedFeatures"] and bool(policy()),
             "firebaseEnabled": settings.FIREBASE_AUTH_ENABLED,
             "pushKey": settings.FIREBASE_VAPID_PUBLIC_KEY if settings.NOTIFICATIONS_PUSH_ENABLED else "",
             "firebaseSdkVersion": settings.FIREBASE_JS_SDK_VERSION,
@@ -165,10 +166,12 @@ def public_client_config(_request):
                 else None
             ),
             "deliveryDispatchRadiusKm": settings.DELIVERY_DISPATCH_RADIUS_KM,
-            "cashfreeEnabled": settings.CASHFREE_ENABLED,
+            "cashfreeEnabled": settings.CASHFREE_ENABLED and "payment" not in website_state(_request)["pausedFeatures"],
             "cashfreeMode": settings.CASHFREE_ENVIRONMENT,
         }
     )
+    response["Cache-Control"] = "no-store"
+    return response
 
 
 def _cashfree_api(method, path, payload=None):
@@ -1576,6 +1579,8 @@ def checkout_quote(request):
         order_type = data.get("orderType", "")
         _, _, quote = _quote_for_items(data, order_type)
         from .rewards import discount
+        if (data.get("coinBlocks") or data.get("coupon")) and "rewards" in website_state(request)["pausedFeatures"]:
+            return _error("Rewards are paused. Refresh checkout without a discount.", 409)
         discount(request.user, data, quote)
     except ValueError as error:
         return _error(str(error))
@@ -1612,14 +1617,22 @@ def create_order(request):
     try:
         data = _json_body(request)
         key = uuid.UUID(str(data["checkoutKey"])) if "checkoutKey" in data else None
+        expected_online = data.pop("expectOnline", None)
         fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest() if key else ""
         if key:
             previous = Order.objects.filter(customer=request.user, checkout_key=key).first()
             if previous:
                 return _checkout_retry(previous, fingerprint)
+        disabled = website_state(request)["pausedFeatures"]
+        online = settings.CASHFREE_ENABLED and "payment" not in disabled
+        if ((expected_online is not None and expected_online is not online) or
+                ("payment" in disabled and expected_online is not False)):
+            return _error("Payment mode changed. Reload checkout and confirm the new amounts.", 409)
         order_type = data.get("orderType", "")
         items, restaurant, quote = _quote_for_items(data, order_type)
         from .rewards import discount
+        if "rewards" in disabled and (data.get("coinBlocks") or data.get("coupon")):
+            return _error("Rewards are paused. Refresh checkout without a discount.", 409)
         original_quote = quote.copy()
         discount(request.user, data, quote)
     except ValueError as error:
@@ -1726,11 +1739,11 @@ def create_order(request):
                 confirmation_code=confirmation_code,
                 status=(
                     Order.Status.PAYMENT_PENDING
-                    if settings.CASHFREE_ENABLED
+                    if online
                     else Order.Status.PLACED
                 ),
                 gateway_payment_status=(
-                    "pending" if settings.CASHFREE_ENABLED else "not_required"
+                    "pending" if online else "not_required"
                 ),
             )
             OrderItem.objects.bulk_create(
@@ -1761,7 +1774,7 @@ def create_order(request):
         return _error(" ".join(error.messages), 409)
 
     payment_session_id = ""
-    if settings.CASHFREE_ENABLED:
+    if online:
         # Use the local UUID as Cashfree's order ID so webhook/return lookups
         # are unambiguous and retries never create a second local order.
         order.cashfree_order_id = str(order.id)
@@ -1813,9 +1826,9 @@ def create_order(request):
             "customerName": customer_name,
             "customerEmail": customer_email,
             "customerPhone": customer_phone,
-            "confirmationCode": "" if settings.CASHFREE_ENABLED else confirmation_code,
+            "confirmationCode": "" if online else confirmation_code,
             "status": order.status,
-            "paymentRequired": settings.CASHFREE_ENABLED,
+            "paymentRequired": online,
             "paymentSessionId": payment_session_id,
             "cashfreeMode": settings.CASHFREE_ENVIRONMENT,
             "quote": _quote_json_data(quote),
@@ -1829,12 +1842,11 @@ def order_detail(request, order_id):
     role_error = _require_role(request, AccountProfile.Role.CUSTOMER)
     if role_error:
         return role_error
-    order = get_object_or_404(Order, id=order_id, customer=request.user)
-    order = (
-        Order.objects.select_related("restaurant", "delivery_partner")
-        .prefetch_related("items__food__images")
-        .get(id=order.id)
-    )
+    tracking = request.GET.get("tracking") == "1"
+    query = Order.objects.select_related("restaurant", "delivery_partner")
+    if not tracking:
+        query = query.prefetch_related("items__food__images")
+    order = get_object_or_404(query, id=order_id, customer=request.user)
     data = {
         "id": str(order.id),
         "orderNumber": _order_public_number(order),
@@ -1875,6 +1887,7 @@ def order_detail(request, order_id):
         "platformFee": float(order.platform_fee),
         "discount": 0,
         "restaurantPayout": float(order.restaurant_payout),
+        "collectAmount": float(order.customer_total - (order.gateway_amount if order.gateway_payment_status == "success" else 0)),
         "total": float(order.customer_total),
         "confirmationCode": (
             order.confirmation_code
@@ -1923,9 +1936,11 @@ def order_detail(request, order_id):
                 "variantId": item.variant_id,
                 "addons": item.addons,
             }
-            for item in order.items.all()
+            for item in (() if tracking else order.items.all())
         ],
     }
+    if tracking:
+        del data["items"]
     return JsonResponse(data)
 
 
@@ -3132,9 +3147,19 @@ def restaurant_orders(request):
         .prefetch_related("items")
         .order_by("-created_at")
     )
-    return JsonResponse(
-        {"orders": [_restaurant_order_data(order) for order in orders]}
-    )
+    result = {}
+    if "revision" in request.GET:
+        # Track mutable order state without loading every line item on idle polls.
+        fields = ("pk", "status", "preparing_minutes", "accepted_at", "refund_status", "rejection_reason")
+        digest = hashlib.sha256(str((restaurant.pk, timezone.localdate(), restaurant.latitude,
+                                     restaurant.longitude)).encode())
+        for row in orders.prefetch_related(None).order_by("pk").values_list(*fields).iterator():
+            digest.update(repr(row).encode())
+        result["revision"] = digest.hexdigest()
+        if result["revision"] == request.GET["revision"]:
+            return JsonResponse(dict(result, unchanged=True))
+    result["orders"] = [_restaurant_order_data(order) for order in orders.select_related("restaurant")]
+    return JsonResponse(result)
 
 
 @csrf_protect
@@ -3290,6 +3315,15 @@ def delivery_dashboard(request):
     profile, error = _delivery_partner_profile(request)
     if error:
         return error
+    if request.GET.get("live") == "1":
+        data = {"current": _delivery_active(profile), "available": _delivery_offers(profile)}
+        if request.GET.get("summary") == "1":
+            data["summary"] = _delivery_summary(profile)
+        return JsonResponse(data)
+    return JsonResponse(_delivery_summary(profile))
+
+
+def _delivery_summary(profile):
     orders = Order.objects.filter(delivery_partner=profile)
     start, end = _day_bounds(timezone.localdate())
     counts = orders.filter(status=Order.Status.COMPLETED).aggregate(
@@ -3297,11 +3331,11 @@ def delivery_dashboard(request):
     )
     recent_completed = (
         orders.filter(status=Order.Status.COMPLETED)
-        .select_related("restaurant")
+        .select_related("restaurant", "delivery_partner")
         .prefetch_related("items")
         .order_by("-created_at")[:20]
     )
-    return JsonResponse(
+    return (
         {
             "todayDeliveries": counts["today"],
             "completedDeliveries": counts["total"],
@@ -3323,6 +3357,7 @@ def _delivery_order_data(order):
         "status": order.get_status_display(),
         "orderType": order.order_type,
         "restaurantPayout": float(order.restaurant_payout),
+        "collectAmount": float(order.customer_total - (order.gateway_amount if order.gateway_payment_status == "success" else 0)),
         **_delivery_option_snapshot_data(order),
         "restaurant": {
             "name": order.restaurant.name,
@@ -3361,7 +3396,7 @@ def _delivery_order_data(order):
                 "variantId": item.variant_id,
                 "addons": item.addons,
             }
-            for item in order.items.all()
+            for item in (order.items.all() if order.delivery_partner_id else ())
         ],
         "location": (
             _latest_delivery_location(order.delivery_partner)
@@ -3376,13 +3411,17 @@ def delivery_available_orders(request):
     profile, error = _delivery_partner_profile(request)
     if error:
         return error
+    return JsonResponse(_delivery_offers(profile))
+
+
+def _delivery_offers(profile):
     orders = Order.objects.filter(
         order_type=Order.OrderType.DELIVERY,
         status=Order.Status.READY_FOR_PICKUP,
         delivery_partner__isnull=True,
-    ).select_related("restaurant").prefetch_related("items")
+    ).select_related("restaurant")
     driver_location = _latest_delivery_location(profile)
-    fresh_partner_locations = list(
+    fresh_partner_locations = (
         AccountProfile.objects.filter(
             role=AccountProfile.Role.DELIVERY_PARTNER,
             approved=True,
@@ -3453,7 +3492,7 @@ def delivery_available_orders(request):
             }
         )
         offers.append(offer)
-    return JsonResponse(
+    return (
         {
             "orders": offers,
             "eligibleCount": eligible_count,
@@ -3468,6 +3507,10 @@ def delivery_current_order(request):
     profile, error = _delivery_partner_profile(request)
     if error:
         return error
+    return JsonResponse(_delivery_active(profile))
+
+
+def _delivery_active(profile):
     orders = list(
         Order.objects.filter(
             delivery_partner=profile,
@@ -3477,12 +3520,12 @@ def delivery_current_order(request):
                 Order.Status.OUT_FOR_DELIVERY,
             ],
         )
-        .select_related("restaurant")
+        .select_related("restaurant", "delivery_partner")
         .prefetch_related("items")
         .order_by("-created_at")
     )
     delivery_orders = [_delivery_order_data(order) for order in orders]
-    return JsonResponse(
+    return (
         {
             "orders": delivery_orders,
             "order": delivery_orders[0] if delivery_orders else None,
@@ -3585,6 +3628,8 @@ def delivery_update_location(request, order_id):
     profile.longitude = longitude.quantize(Decimal("0.000001"))
     profile.location_updated_at = timezone.now()
     profile.save(update_fields=["latitude", "longitude", "location_updated_at"])
+    from .order_events import publish_refresh
+    transaction.on_commit(lambda: publish_refresh(order.pk), robust=True)
     return JsonResponse({"message": "Location updated.", "updatedAt": profile.location_updated_at.isoformat()})
 
 
@@ -3632,7 +3677,15 @@ def _confirm_order_with_code(order, code, completion_label, allowed_statuses):
         from .rewards import complete_order
         locked_order.status = Order.Status.COMPLETED
         locked_order.save(update_fields=["status"])
-        complete_order(locked_order)
+        try:
+            with transaction.atomic():
+                complete_order(locked_order)
+        except Exception:
+            # Failed bonus work must not roll back an OTP-confirmed delivery.
+            logger.exception("Referral credit needs review for order %s", locked_order.pk)
+            from .models import WebsiteEvent
+            transaction.on_commit(lambda: WebsiteEvent.objects.create(
+                feature="rewards", reason=f"Review referral credit for order {locked_order.pk}"), robust=True)
         if locked_order.delivery_partner_id and not Order.objects.filter(
             delivery_partner_id=locked_order.delivery_partner_id,
             status__in=[Order.Status.ASSIGNED, Order.Status.PICKED_UP, Order.Status.OUT_FOR_DELIVERY],
@@ -3825,3 +3878,113 @@ def cancel_order(request, order_id):
         "status": order.status,
         "refundStatus": order.refund_status,
     })
+
+
+def website_state(request):
+    """Read once per request. Manual pauses always override automatic recovery."""
+    import os
+    from .models import WebsiteControl
+    if hasattr(request, "_website_state"):
+        return request._website_state
+    row = WebsiteControl.objects.filter(pk=1).first() or WebsiteControl()
+    now = timezone.now().timestamp()
+    mode = row.mode
+    disabled = {key for key in ("ads", "rewards", "daily", "payment", "whatsapp")
+                if getattr(row, "pause_" + key)}
+    if mode == "auto":
+        tripped = {k for k, value in row.health.items() if value.get("until", 0) > now}
+        disabled.update(tripped)
+        try:
+            # Five-minute average, normalized to the CPUs available to the process.
+            busy = os.getloadavg()[1] >= 1.5 * len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            busy = False
+        mode = "emergency" if len(tripped) >= 3 else "lite" if busy else "normal"
+    if mode in ("lite", "emergency"):
+        disabled.update(("ads", "rewards"))
+    if mode == "emergency":
+        disabled.update(("payment", "daily"))
+    if "payment" in disabled:
+        disabled.add("daily")
+    request._website_control = row
+    request._website_state = {"siteMode": mode, "pausedFeatures": sorted(disabled)}
+    return request._website_state
+
+
+def feature_result(request, feature, failed):
+    """Three server failures in two minutes pause the feature for two minutes.
+    After cooldown a real request can retry. Three successes clear the incident.
+    """
+    from .models import WebsiteControl, WebsiteEvent
+    policy = request._website_control
+    if policy.mode != "auto" or (not failed and feature not in policy.health):
+        return
+    try:
+        with transaction.atomic():
+            row = WebsiteControl.objects.select_for_update().filter(pk=1, mode="auto").first()
+            if not row:
+                return
+            now = timezone.now().timestamp()
+            state = row.health.get(feature, {})
+            if state.get("until", 0) > now:
+                return
+            if failed:
+                count = state.get("count", 0) + 1 if now - state.get("start", 0) < 120 else 1
+                if count >= 3 or state.get("until"):
+                    row.health[feature] = {"until": now + 120}
+                    WebsiteEvent.objects.create(feature=feature, reason="Server errors. Paused for 120 seconds.")
+                else:
+                    row.health[feature] = {"count": count, "start": now if count == 1 else state["start"]}
+            elif state.get("until"):
+                state["success"] = state.get("success", 0) + 1
+                if state["success"] >= 3:
+                    row.health.pop(feature)
+                    WebsiteEvent.objects.create(feature=feature, reason="Recovered after three successful requests.")
+            elif state:
+                row.health.pop(feature)
+            else:
+                return
+            row.save(update_fields=["health"])
+    except Exception:
+        logger.exception("Could not record website health for %s", feature)
+
+
+def controlled_request(request, handler, *args, **kwargs):
+    """Never intercept payment callbacks, order status, refunds or existing subscriptions."""
+    route = request.path.rstrip("/")
+    feature = {"/api/customer/ad": "ads", "/api/customer/rewards": "rewards",
+               "/api/auth/whatsapp/send": "whatsapp", "/api/customer/orders": "payment"}.get(route)
+    if route in ("/api/customer/daily", "/api/restaurant/ads", "/api/advertiser/panel") and request.method == "POST":
+        if request.content_type == "multipart/form-data" and route == "/api/advertiser/panel":
+            return handler(request, *args, **kwargs)
+        try:
+            action = _json_body(request).get("action")
+        except ValueError:
+            action = None
+        if route.endswith("/daily") and action in ("subscribe", "pay"):
+            feature = "daily"
+        elif not route.endswith("/daily") and action in ("create", "pay", "resume"):
+            disabled = website_state(request)["pausedFeatures"]
+            if "ads" in disabled or (action == "pay" and "payment" in disabled):
+                return _error("New promotions are temporarily paused.", 503)
+    if not feature:
+        return handler(request, *args, **kwargs)
+    paused = website_state(request)["pausedFeatures"]
+    if feature in paused:
+        if feature == "ads":
+            return JsonResponse({"ads": [], "ad": None, "counted": False})
+        if feature == "payment":
+            return handler(request, *args, **kwargs)
+        return _error("This feature is temporarily paused. Try again later.", 409)
+    try:
+        response = handler(request, *args, **kwargs)
+    except Exception:
+        if feature != "payment":
+            feature_result(request, feature, True)
+        raise
+    if feature == "payment":
+        if response.status_code == 502 or (response.status_code == 201 and settings.CASHFREE_ENABLED):
+            feature_result(request, feature, response.status_code == 502)
+    elif response.status_code >= 500 or response.status_code < 300:
+        feature_result(request, feature, response.status_code >= 500)
+    return response
