@@ -180,6 +180,7 @@ SIMPLE_JWT = {
 CORS_ALLOW_CREDENTIALS = True
 CORS_URLS_REGEX = r"^/api/.*$"
 CORS_ALLOW_HEADERS = [
+    "x-turnstile-token",
     "accept",
     "authorization",
     "content-type",
@@ -307,3 +308,10 @@ WA_NUMBER_ID = os.getenv("WA_NUMBER_ID", "").strip()
 WA_LANGUAGE = os.getenv("WA_LANGUAGE", "en")
 WA_VERSION = os.getenv("WA_VERSION", "v23.0")
 WA_LOGIN = bool(WA_TOKEN and WA_NUMBER_ID and env_bool("WA_LOGIN", False))
+
+TURNSTILE_ENABLED = env_bool("TURNSTILE_ENABLED")
+TURNSTILE_SITE_KEY = os.environ.get("TURNSTILE_SITE_KEY", "").strip()
+TURNSTILE_SECRET_KEY = os.environ.get("TURNSTILE_SECRET_KEY", "").strip()
+TURNSTILE_HOSTS = env_list("TURNSTILE_HOSTS", "ramjicart.in,www.ramjicart.in")
+if TURNSTILE_ENABLED and not (TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY and TURNSTILE_HOSTS):
+    raise ImproperlyConfigured("Configure Turnstile keys and hosts before enabling verification.")

@@ -150,6 +150,7 @@ class CashfreeAPIError(RuntimeError):
 
 @require_GET
 def public_client_config(_request):
+    from .turnstile import public_settings
     from .whatsapp import policy
     response = JsonResponse(
         {
@@ -157,6 +158,7 @@ def public_client_config(_request):
             "googleMapsMapId": settings.GOOGLE_MAPS_MAP_ID,
             **website_state(_request),
             "whatsappLogin": "whatsapp" not in website_state(_request)["pausedFeatures"] and bool(policy()),
+            "turnstile": public_settings(),
             "firebaseEnabled": settings.FIREBASE_AUTH_ENABLED,
             "pushKey": settings.FIREBASE_VAPID_PUBLIC_KEY if settings.NOTIFICATIONS_PUSH_ENABLED else "",
             "firebaseSdkVersion": settings.FIREBASE_JS_SDK_VERSION,
@@ -3951,6 +3953,10 @@ def feature_result(request, feature, failed):
 
 def controlled_request(request, handler, *args, **kwargs):
     """Never intercept payment callbacks, order status, refunds or existing subscriptions."""
+    from .turnstile import check_request
+    rejection = check_request(request)
+    if rejection is not None:
+        return rejection
     route = request.path.rstrip("/")
     feature = {"/api/customer/ad": "ads", "/api/customer/rewards": "rewards",
                "/api/auth/whatsapp/send": "whatsapp", "/api/customer/orders": "payment"}.get(route)
