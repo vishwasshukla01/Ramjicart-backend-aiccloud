@@ -1,4 +1,5 @@
 """Run from the backend root with venv/bin/python and a terminal."""
+import argparse
 import getpass
 import json
 import os
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import URLError
 from urllib.request import urlopen
 
 from dotenv import set_key, dotenv_values
@@ -28,6 +30,19 @@ def install(source, target):
         os.replace(tmp, target)
 
 
+def running_config():
+    # Check the restarted production workers even if the VPS cannot reach the public edge.
+    socket = Path("gunicorn.sock")
+    if socket.is_socket():
+        raw = subprocess.check_output([
+            "curl", "-fsS", "--max-time", "12", "--unix-socket", str(socket.resolve()),
+            "-H", "X-Forwarded-Proto: https", "http://api.ramjicart.in/api/config/public",
+        ])
+        return json.loads(raw)
+    with urlopen("https://api.ramjicart.in/api/config/public", timeout=12) as response:
+        return json.load(response)
+
+
 def main():
     if not sys.stdin.isatty():
         sys.exit("Use an interactive SSH terminal")
@@ -35,12 +50,21 @@ def main():
     if not env.is_file() or env.is_symlink():
         sys.exit("Check backend .env")
     run(sys.executable, "manage.py", "check")
-    disable = sys.argv[1:] == ["off"]
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", nargs="?", choices=["on", "off"], default="on")
+    parser.add_argument("--frontend-verified", action="store_true",
+                        help="Use only after confirming the live login, registration, checkout and JS from another network")
+    args = parser.parse_args()
+    disable = args.mode == "off"
     values = {"TURNSTILE_ENABLED": "False" if disable else "True"}
     if not disable:
-        with urlopen("https://ramjicart.in/js/api.js?v=verify1", timeout=12) as response:
-            if b"X-Turnstile-Token" not in response.read():
-                sys.exit("Frontend pending. Retry after deployment.")
+        if not args.frontend_verified:
+            try:
+                with urlopen("https://ramjicart.in/js/api.js?v=verify1", timeout=12) as response:
+                    if b"X-Turnstile-Token" not in response.read():
+                        sys.exit("Frontend pending. Retry after deployment.")
+            except (URLError, TimeoutError) as exc:
+                sys.exit(f"Frontend check failed ({exc}). No changes made. Verify frontend independently.")
         site = input("Site key: ").strip()
         secret = getpass.getpass("Secret key (hidden): ").strip()
         if not (re.fullmatch(r"0x[\w-]{15,80}", site, re.ASCII)
@@ -67,8 +91,7 @@ def main():
             run("systemctl", "restart", "gunicorn")
             time.sleep(4)
             run("systemctl", "is-active", "gunicorn")
-            with urlopen("https://api.ramjicart.in/api/config/public", timeout=12) as response:
-                live = json.load(response)["turnstile"]
+            live = running_config()["turnstile"]
             if disable and live is not None or not disable and (live or {}).get("siteKey") != site:
                 raise RuntimeError("Live configuration mismatch")
         except BaseException:
