@@ -31,8 +31,11 @@ class PromotionTests(TestCase):
             offers = self.slot(page="order", orderId=str(order.pk))["ads"]
         self.assertEqual(len(offers), 2)
         self.assertEqual({item["id"] for item in offers}, {self.shop.pk, other.pk})
+        with patch("orders.ads.time", **{"time.return_value": 10.99}):
+            self.assertFalse(self.slot(ticket=offers[0]["ticket"])["counted"])
         for item in offers:
-            self.assertTrue(self.slot(ticket=item["ticket"])["counted"])
+            with patch("orders.ads.time", **{"time.return_value": 11}):
+                self.assertTrue(self.slot(ticket=item["ticket"])["counted"])
             self.assertFalse(self.slot(ticket=item["ticket"])["counted"])
         self.assertEqual(sum(a.spent for a in AdCampaign.objects.filter(shop=other)), 20)
         ad.refresh_from_db()

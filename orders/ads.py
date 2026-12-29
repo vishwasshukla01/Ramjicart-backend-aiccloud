@@ -12,7 +12,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.core import signing
 from django.db import transaction, IntegrityError
-from django.db.models import Q
+from django.db.models import F, Q
 from django.http import JsonResponse
 from django.urls import reverse
 from django.utils import timezone
@@ -264,6 +264,12 @@ def placement(request):
         candidates = candidates.filter(hero=True, premium=True, house=False)
     else:
         candidates = candidates.filter(hero=False).filter(Q(house=True) | Q(premium=page == "order"))
+    # Skip unpayable campaigns before loading related shops and logos.
+    candidates = candidates.filter(
+        Q(house=True) | (Q(payment__isnull=False, rate__gt=0,
+                           budget__gte=F("spent") + F("rate"), daily__gte=F("rate"))
+                          & ~Q(payment="") & (~Q(day=day) | Q(daily__gte=F("today") + F("rate"))))
+    )
     paid, free = {}, {}
     for ad in candidates:
         if eligible(ad, lat, lon, day):
@@ -301,9 +307,9 @@ def confirmed_order(user, order_id):
 
 def count_view(ticket, user, viewer, day):
     pk, owner, lat, lon, date, issued, order_id, page = signing.loads(ticket, salt="placement-v2", max_age=300)
-    if order_id and not confirmed_order(user, order_id):
-        return reply(counted=False)
     if owner != viewer or date != day.isoformat() or time.time()-issued < 1:
+        return reply(counted=False)
+    if order_id and not confirmed_order(user, order_id):
         return reply(counted=False)
     try:
         with transaction.atomic():
