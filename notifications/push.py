@@ -1,6 +1,7 @@
 """Send public campaign copy and fixed status labels. Private details stay in the authenticated inbox."""
 import json
 import logging
+from threading import Lock
 from datetime import timedelta
 
 from django.conf import settings
@@ -38,7 +39,15 @@ def push_data(notice):
     return data
 
 
+_init_lock = Lock()
+
+
 def firebase_app():
+    with _init_lock:
+        return _firebase_app()
+
+
+def _firebase_app():
     import firebase_admin
     from firebase_admin import credentials
     try:
@@ -49,13 +58,18 @@ def firebase_app():
         return firebase_admin.initialize_app(credentials.Certificate(source), name="ramjicart-push")
 
 
-def send_pending(now):
+def send_pending(now, *, orders_only=False):
     if not settings.NOTIFICATIONS_PUSH_ENABLED:
         return
+    due = Delivery.objects.filter(due__lte=now)
+    if orders_only:
+        due = due.filter(notice__order__isnull=False)
+    batch = list(due.order_by("due", "pk").values_list("pk", flat=True)[:200])
+    if not batch:
+        return False
     from firebase_admin import messaging
     app = firebase_app()
-    due = Delivery.objects.filter(due__lte=now).order_by("due").values_list("pk", flat=True)[:200]
-    for pk in list(due):
+    for pk in batch:
         if not Delivery.objects.filter(pk=pk, due__lte=now).update(
             due=timezone.now() + timedelta(minutes=5), attempts=F("attempts") + 1
         ):
@@ -91,3 +105,4 @@ def send_pending(now):
             Delivery.objects.filter(pk=pk).update(due=timezone.now() + timedelta(minutes=2 ** job.attempts))
         else:
             job.delete()
+    return len(batch) == 200

@@ -339,8 +339,6 @@ def _discovery_context(request):
         raise ValueError("City must be 100 characters or fewer.")
     if latitude is not None:
         return {"latitude": latitude, "longitude": longitude, "city": "", "pincode": ""}
-    if city or pincode:
-        return {"latitude": None, "longitude": None, "city": city, "pincode": pincode}
     return None
 
 
@@ -1114,6 +1112,15 @@ def category_detail(request, slug):
         category=category, available=True, restaurant__approved=True,
     ).select_related("restaurant", "category").prefetch_related("images").order_by("restaurant__name", "name")
     meta = {}
+    if _location_contract_requested(request):
+        try:
+            area = _discovery_context(request)
+        except ValueError as error:
+            return _error(str(error))
+        nearby = _nearby_restaurants(request, area, for_menu=True)[0] if area else []
+        foods = foods.filter(restaurant_id__in=[shop.pk for shop in nearby])
+        if not area:
+            return JsonResponse({"location_required": True, "shops": [], "nextPage": None})
     if "page" in request.GET:
         query = request.GET.get("search", "").strip()
         if query:
@@ -1233,7 +1240,7 @@ def _rank_shops(shops, distances, location_key):
         score = 35 * proximity + 4 * min(rating, 5) + stats.get(shop.pk, 15)
         if shop.created_at >= cutoff:
             score += 10
-        return (-score, location_key(shop), shop.pk)
+        return (distance if distance is not None else 0, -score, location_key(shop), shop.pk)
     shops.sort(key=key)
 
 
@@ -1859,6 +1866,14 @@ def create_order(request):
         return _error("Add a phone number to your account before ordering.")
     if order_type == Order.OrderType.DELIVERY and not delivery_address:
         return _error("A delivery address is required for delivery orders.")
+    if is_delivery:
+        if delivery_latitude is None:
+            return _error("Confirm the delivery pin on the map before ordering.")
+        if restaurant.latitude is None or restaurant.longitude is None:
+            return _error("This restaurant has no delivery pin. Choose another restaurant.", 409)
+        radius = settings.CUSTOMER_DISCOVERY_RADIUS_KM
+        if _distance_km(delivery_latitude, delivery_longitude, restaurant.latitude, restaurant.longitude) > radius:
+            return _error(f"Delivery is limited to {radius:g} km. Change the pin or choose a nearer restaurant.", 409)
     if len(delivery_address) > 2000:
         return _error("Delivery address is too long.")
     confirmation_code = f"{secrets.randbelow(10000):04d}"

@@ -111,7 +111,7 @@ class DeliveryCartAPITests(TestCase):
             Food(restaurant=self.restaurant, name=f"Item {i}", price=20, available=True)
             for i in range(12)
         ])
-        request = RequestFactory().get("/", {"city": "Basti"})
+        request = RequestFactory().get("/", {"latitude":"26.80", "longitude":"82.73"})
         for view, expected in ((foods, 13), (popular_foods, 4)):
             # Nearby shops, category exclusions, menu and images.
             with self.subTest(view=view.__name__), self.assertNumQueries(4):
@@ -218,7 +218,7 @@ class DeliveryCartAPITests(TestCase):
             payload = {"orderType":kind, "items":[{"foodId":food.pk, "quantity":1,
                 "variantId":created["variants"][0]["id"], "addonIds":[created["addons"][0]["id"]]}]}
             if kind == "delivery":
-                payload.update(deliveryAddress="Market Road", deliveryOption=DeliverySpeedOption.Code.FAST)
+                payload.update(deliveryAddress="Market Road", latitude="26.80", longitude="82.73", deliveryOption=DeliverySpeedOption.Code.FAST)
             else:
                 payload.update(deliveryAddress="Previous address", latitude="26.80", longitude="82.73")
             quote = call(self.client, "post", "customer/checkout/quote", payload)
@@ -288,6 +288,7 @@ class DeliveryCartAPITests(TestCase):
         )
         self.restaurant = Restaurant.objects.create(
             name="Test Kitchen",
+            latitude=26.80, longitude=82.73,
             email="restaurant@example.test",
             approved=True,
             accepting_orders=True,
@@ -361,7 +362,7 @@ class DeliveryCartAPITests(TestCase):
         payload = {
             "orderType": "delivery",
             "deliveryOption": DeliverySpeedOption.Code.FAST,
-            "deliveryAddress": "12 Main Road, Delhi",
+            "deliveryAddress": "12 Main Road, Delhi", "latitude":"26.80", "longitude":"82.73",
             "items": [
                 {
                     "foodId": self.food.id,
@@ -730,6 +731,9 @@ class DeliveryCartAPITests(TestCase):
         )
         self.assertIn("distanceKm", restaurant_items[0])
 
+        paged = self.client.get("/api/customer/restaurants" + query + "&page=1")
+        self.assertEqual([r["id"] for r in paged.json()["restaurants"]],
+                         [self.restaurant.id, farther_restaurant.id])
         foods_response = self.client.get("/api/customer/foods" + query)
         self.assertEqual(foods_response.status_code, 200)
         foods_payload = foods_response.json()
@@ -799,14 +803,14 @@ class DeliveryCartAPITests(TestCase):
             Food.objects.create(name=f"Roll {n:02}", restaurant=self.restaurant,
                                 category=self.category, price=10, available=True)
         for n in range(13):
-            shop = Restaurant.objects.create(name=f"Shop {n}", city="PageTown",
+            shop = Restaurant.objects.create(name=f"Shop {n}", city="PageTown", latitude=26.80, longitude=82.73,
                 approved=True, accepting_orders=True, email=f"r{n}@example.test")
             Food.objects.create(name="Soup", restaurant=shop, category=self.category, price=12)
         def get(path):
             response = self.client.get("/api/customer/" + path)
             self.assertEqual(response.status_code, 200)
             return response.json()
-        url = "restaurants?city=PageTown&shopCategory=meals&page="
+        url = "restaurants?latitude=26.8&longitude=82.73&shopCategory=meals&page="
         first, second = get(url+"1"), get(url+"2")
         self.assertEqual(len(first["restaurants"]), 12)
         self.assertEqual(len(second["restaurants"]), 2)
@@ -817,13 +821,13 @@ class DeliveryCartAPITests(TestCase):
         self.assertEqual(len(get(menu+"1&search=Roll")["foods"]), 15)
         self.assertEqual(get(menu+"1&search=Roll%2023")["foods"][0]["name"], "Roll 23")
         self.assertEqual(get("categories/"+self.category.slug+"?page=1")["nextPage"], 2)
-        popular = "foods/popular?city=PageTown&ranked=1"
+        popular = "foods/popular?latitude=26.8&longitude=82.73&ranked=1"
         before = get(popular)
         self.assertEqual(len(before), 4)
         self.assertEqual(get(popular), before)
         Food.objects.filter(pk=before[0]["id"]).update(available=False)
         self.assertNotIn(before[0]["id"], [r["id"] for r in get(popular)])
-        self.assertEqual(get("foods/popular?city=NoShopHere&ranked=1"), [])
+        self.assertEqual(get("foods/popular?latitude=25&longitude=80&ranked=1"), [])
 
     def test_paging_keeps_pending_orders_and_full_totals(self):
         owner = get_user_model().objects.create_user(username="page-owner")
@@ -854,30 +858,24 @@ class DeliveryCartAPITests(TestCase):
         self.assertEqual(len(searched["orders"]), 2)
         self.assertEqual(searched["stats"]["total"], 26)
 
-    def test_city_mode_keeps_existing_list_shape_and_null_distance(self):
-        self.restaurant.city = "Distance City"
-        self.restaurant.save(update_fields=["city"])
-        legacy = self.client.get("/api/customer/foods")
-        self.assertEqual(legacy.status_code, 200)
-        self.assertIsInstance(legacy.json(), list)
+    def test_city_or_postcode_alone_cannot_select_a_delivery_area(self):
+        for endpoint in ["foods", "restaurants", "foods/popular"]:
+            result = self.client.get(f"/api/customer/{endpoint}?city=Town&pincode=272163&v=2")
+            self.assertTrue(result.json()["location_required"])
 
-        response = self.client.get("/api/customer/foods?city=Distance%20City&v=2")
-        self.assertEqual(response.status_code, 200)
-        self.assertIsInstance(response.json(), list)
-        self.assertTrue(response.json())
-        self.assertTrue(all(item["distance_km"] is None for item in response.json()))
-
-        restaurants_response = self.client.get(
-            "/api/customer/restaurants?city=Distance%20City&v=2"
-        )
-        self.assertEqual(restaurants_response.status_code, 200)
-        self.assertEqual(set(restaurants_response.json()), {"restaurants"})
-        self.assertTrue(
-            all(
-                item["distance_km"] is None
-                for item in restaurants_response.json()["restaurants"]
-            )
-        )
+    @override_settings(CUSTOMER_DISCOVERY_RADIUS_KM=5, CASHFREE_ENABLED=False, CACHES={"default":{"BACKEND":"django.core.cache.backends.locmem.LocMemCache","LOCATION":"pin-tests"}})
+    def test_delivery_pin_required_and_range_checked_before_stock(self):
+        self.login_customer()
+        for lat, lng in [("", ""), ("26.846", "82.73")]:
+            response = self.client.post("/api/customer/orders",
+                self.order_payload(latitude=lat, longitude=lng), format="json")
+            self.assertIn(response.status_code, [400,409])
+        self.assertFalse(Order.objects.exists())
+        self.food.refresh_from_db()
+        self.assertEqual(self.food.stock_quantity, 5)
+        result = self.client.post("/api/customer/orders",
+            self.order_payload(latitude="26.844"), format="json")
+        self.assertEqual(result.status_code, 201, result.content)
 
     def test_customer_food_detail_contains_legacy_image_and_options(self):
         response = self.client.get(f"/api/customer/foods/{self.food.id}")

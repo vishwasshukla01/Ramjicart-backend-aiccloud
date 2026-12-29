@@ -14,3 +14,7 @@ Push defaults to off. Enable only with HTTPS, Firebase Cloud Messaging, the proj
 * notifications/jobs.py checks nearby offers, scheduled dates and 30-minute preparation reminders. Admin campaigns require an enabled flag, a due time and a matching voluntary city subscription. Test on an isolated database before running on live data.
 * notifications/push.py handles device retries. In-app notices remain available if push fails. Re-enable device alerts after clearing browser data.
 * Run python manage.py test notifications orders on an isolated database. Push transport is mocked in tests. Confirm order sound with the existing restaurant sound control and streaming connection.
+
+## Immediate order pushes
+
+On PostgreSQL the existing --loop process also listens on ramjicart_push_ready using a dedicated session. Use a direct or session-pooled connection that supports LISTEN. Restart both Gunicorn and the notification worker after updating. No migration is needed for this change. Allow two additional database sessions for the listener and its order queries. Keep the 30-second sweep for missed events, scheduled promotions and retries. SQLite and one-shot runs use only the sweep. The wake signal contains no customer data. Firebase and device delivery times may vary.

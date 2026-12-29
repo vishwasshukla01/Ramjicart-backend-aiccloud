@@ -76,6 +76,10 @@ if FIREBASE_AUTH_ENABLED:
     if FIREBASE_SERVICE_ACCOUNT_FILE and not Path(FIREBASE_SERVICE_ACCOUNT_FILE).is_file():
         raise ImproperlyConfigured("FIREBASE_SERVICE_ACCOUNT_FILE does not exist.")
 
+CUSTOMER_DISCOVERY_RADIUS_KM = float(os.environ.get("CUSTOMER_DISCOVERY_RADIUS_KM", "5"))
+if not 0 < CUSTOMER_DISCOVERY_RADIUS_KM <= 200:
+    raise ImproperlyConfigured("Customer radius must be positive and at most 200 km.")
+
 DELIVERY_DISPATCH_RADIUS_KM = float(os.environ.get("DELIVERY_DISPATCH_RADIUS_KM", "10"))
 if DELIVERY_DISPATCH_RADIUS_KM <= 0:
     raise ImproperlyConfigured("DELIVERY_DISPATCH_RADIUS_KM must be greater than zero.")

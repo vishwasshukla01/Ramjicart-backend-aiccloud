@@ -201,3 +201,76 @@ class NotificationTests(TestCase):
         send_pending(timezone.now()+timedelta(minutes=3))
         self.assertFalse(Delivery.objects.exists())
         self.assertNotIn("private test", str(send.call_args.args[0].data))
+
+
+    @override_settings(NOTIFICATIONS_PUSH_ENABLED=True)
+    @patch("notifications.events.wake_after_commit")
+    def test_push_wakes_only_for_new_order_delivery(self, wake):
+        order = self.order()
+        wake.reset_mock()
+        Device.objects.create(user=self.customer, fingerprint="wake", token="example")
+        for _ in range(2):
+            record(self.customer.pk, "new-status", "accepted", "Accepted", order)
+        record(self.customer.pk, "campaign-only", "offer", "Offer")
+        wake.assert_called_once_with()
+
+    @patch("notifications.events.wake_after_commit")
+    def test_ready_dispatch_without_customer_device(self, wake):
+        order = self.order(status=Order.Status.READY_FOR_PICKUP, gateway_payment_status="not_required")
+        wake.assert_any_call(dispatch=True)
+
+    @patch("notifications.wake._publish")
+    def test_wake_commit_and_rollback(self, publish):
+        from .wake import wake_after_commit
+        with patch("notifications.wake.connection") as db:
+            db.vendor = "postgresql"
+            with self.captureOnCommitCallbacks(execute=True):
+                with transaction.atomic():
+                    wake_after_commit(True)
+                    transaction.set_rollback(True)
+                wake_after_commit()
+                publish.assert_not_called()
+            publish.assert_called_once_with(False)
+
+    @override_settings(NOTIFICATIONS_PUSH_ENABLED=True)
+    @patch("notifications.push.firebase_app")
+    @patch("firebase_admin.messaging.send")
+    def test_fast_lane_skips_offers_and_sweep_does_not_resend(self, send, app):
+        from .wake import flush_orders
+        order = self.order()
+        Device.objects.create(user=self.customer, fingerprint="fast", token="fake")
+        record(self.customer.pk, "offer-only", "offer", "Offer")
+        record(self.customer.pk, "order-only", "accepted", "Accepted", order)
+        flush_orders(False)
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(Delivery.objects.get().notice.kind, "offer")
+        send_pending(timezone.now())
+        self.assertEqual(send.call_count, 2)
+
+    @override_settings(NOTIFICATIONS_PUSH_ENABLED=False)
+    def test_worker_single_pass(self):
+        from django.core.management import call_command
+        call_command("process_notifications")
+
+    def test_listener_drains_on_order_and_dispatch(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import Mock, call
+        from threading import Event
+        from .wake import listen, CHANNEL
+        stop = Event()
+        def events():
+            yield SimpleNamespace(payload="order")
+            yield SimpleNamespace(payload="dispatch")
+            stop.set()
+        driver = Mock()
+        from contextlib import nullcontext
+        raw = Mock()
+        raw.notifies.return_value = events()
+        driver.connect.return_value = nullcontext(raw)
+        with patch("orders.streaming._postgres_connection_info", return_value=""), \
+                patch.dict(sys.modules, {"psycopg": driver}), \
+                patch("notifications.wake.flush_orders") as flush:
+            listen(stop)
+        raw.execute.assert_called_once_with("LISTEN " + CHANNEL)
+        self.assertEqual(flush.call_args_list, [call(True), call(False), call(True)])

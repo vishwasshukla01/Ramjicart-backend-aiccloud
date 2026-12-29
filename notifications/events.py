@@ -8,6 +8,7 @@ from django.dispatch import receiver
 from orders.inventory import low_stock
 from orders.models import AccountProfile, Order
 from .models import Delivery, Device, Notice
+from .wake import wake_after_commit
 
 S = Order.Status
 MESSAGES = {
@@ -33,10 +34,12 @@ def record(user_id, key, kind, message, order=None, *, campaign=None):
         defaults={"kind": kind, "message": message, "order": order, "campaign": campaign},
     )
     if created and settings.NOTIFICATIONS_PUSH_ENABLED:
-        Delivery.objects.bulk_create([
+        queued = Delivery.objects.bulk_create([
             Delivery(notice=notice, device_id=pk)
             for pk in Device.objects.filter(user_id=user_id).values_list("pk", flat=True)
         ], ignore_conflicts=True)
+        if queued and order is not None and kind not in {"nearby", "scheduled", "delay"}:
+            wake_after_commit()
     return notice
 
 
@@ -71,6 +74,8 @@ def notify_order(sender, instance, created, raw, update_fields, **kwargs):
     text = MESSAGES[status]
     if status == S.READY_FOR_PICKUP and order.order_type == Order.OrderType.DELIVERY:
         text = "Ready for delivery partner pickup"
+        # Drivers may have devices even when the buyer has none.
+        wake_after_commit(dispatch=True)
     record(order.customer_id, f"{order.pk}:{status}", status, f"{ref} · {text}", order)
     if status == S.PAYMENT_FAILED:
         admins(order, status, f"{ref} · {text}")
