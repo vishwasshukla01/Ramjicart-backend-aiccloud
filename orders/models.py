@@ -56,6 +56,7 @@ class AccountProfile(models.Model):
 
 
 class Restaurant(models.Model):
+    ads_cover = models.FileField(upload_to="ads-covers/", blank=True, editable=False)
     owner = models.OneToOneField(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -818,6 +819,7 @@ class PhoneChallenge(models.Model):
 
 
 class Advertiser(models.Model):
+    ads_cover = models.FileField(upload_to="ads-covers/", blank=True, editable=False)
     owner = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     name = models.CharField(max_length=80)
     phone = models.CharField(max_length=10)

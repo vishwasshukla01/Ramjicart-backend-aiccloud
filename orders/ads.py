@@ -9,6 +9,7 @@ import secrets
 import time
 from decimal import Decimal
 
+from PIL import Image
 from django.conf import settings
 from django.core import signing
 from django.db import transaction, IntegrityError
@@ -109,7 +110,8 @@ def advertiser_panel(request):
             business = new_business(request)
         except (ValidationError, ValueError, KeyError, ArithmeticError, IntegrityError):
             return views._error("Check your business details, location and HTTPS website.")
-    elif request.method == "POST" and request.content_type == "multipart/form-data":
+    elif (request.method == "POST" and request.content_type == "multipart/form-data"
+          and request.POST.get("action") not in ("cover", "remove_cover")):
         return views._error("A business already exists.", 409)
     if not business.active:
         return views._error("Promotions for this business have been disabled.", 403)
@@ -151,7 +153,39 @@ def panel(request):
     return campaigns(request, shop, False)
 
 
+def update_cover(request, shop):
+    action = request.POST.get("action")
+    image = None
+    if action == "cover":
+        upload = request.FILES.get("cover")
+        if not upload or upload.size > 2 * 1024 * 1024:
+            return views._error("Choose an image up to 2 MB.")
+        try:
+            with Image.open(upload, formats=["JPEG", "PNG", "WEBP"]) as source:
+                if source.width * source.height > 16000000:
+                    return views._error("Choose a photo up to 16 megapixels.")
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return views._error("Choose a valid JPG, PNG or WebP image.")
+        image = views.compress_upload(upload, max_dimension=1920)
+        if not image:
+            return views._error("Could not read that image.")
+    with transaction.atomic():
+        owner = type(shop).objects.select_for_update().get(pk=shop.pk, owner=request.user)
+        old = owner.ads_cover
+        owner.ads_cover = image or ""
+        owner.save(update_fields=["ads_cover"])
+        if old and old.name.startswith("ads-covers/"):
+            transaction.on_commit(lambda: old.storage.delete(old.name), robust=True)
+        shop.ads_cover = owner.ads_cover.name
+    return None
+
+
 def campaigns(request, shop, independent):
+    if (request.method == "POST" and request.content_type == "multipart/form-data"
+            and request.POST.get("action") in ("cover", "remove_cover")):
+        error = update_cover(request, shop)
+        if error is not None:
+            return error
     owner = {"advertiser": shop} if independent else {"shop": shop}
     rows = AdCampaign.objects.filter(**owner, house=False)
     rate = getattr(settings, "AD_RATE_PAISE", 5)
@@ -193,7 +227,8 @@ def campaigns(request, shop, independent):
                     rows.filter(pk=ad.pk).update(paused=action == "pause")
         except (AdCampaign.DoesNotExist, ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return views._error("Invalid campaign or settings.")
-    return reply(shop=shop.name, independent=independent, rate=rate, orderRate=settings.AD_ORDER_RATE_PAISE,
+    return reply(coverUrl=request.build_absolute_uri(shop.ads_cover.url) if shop.ads_cover else "",
+                 shop=shop.name, independent=independent, rate=rate, orderRate=settings.AD_ORDER_RATE_PAISE,
                  website=shop.website if independent else "", enabled=settings.CASHFREE_ENABLED and settings.ADS_CHECKOUT_ENABLED,
                  campaigns=[dict(id=a.pk, premium=a.premium, hero=a.hero, headline=a.headline, radius=a.radius, paid=bool(a.payment),
                                  approved=a.approved, paused=a.paused, budget=a.budget, spent=a.spent,

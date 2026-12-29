@@ -89,6 +89,23 @@ class PromotionTests(TestCase):
         AccountProfile.objects.update_or_create(user=user, defaults=dict(role=role, approved=True))
         return user
 
+    def test_restaurant_ads_cover(self):
+        from tempfile import TemporaryDirectory
+        from io import BytesIO
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        with TemporaryDirectory() as root, override_settings(MEDIA_ROOT=root):
+            buffer = BytesIO()
+            Image.new("RGB", (80, 40)).save(buffer, "PNG")
+            self.client.force_authenticate(self.seller)
+            result = self.client.post("/api/advertiser/panel", {"action":"cover",
+                "cover":SimpleUploadedFile("cover.png", buffer.getvalue(), "image/png")}, format="multipart")
+            self.assertEqual(result.status_code, 200, result.content)
+            self.shop.refresh_from_db()
+            self.assertIn(self.shop.ads_cover.name, result.json()["coverUrl"])
+            self.assertTrue(self.shop.ads_cover)
+            self.assertFalse(self.shop.logo)
+
     def panel(self, **data):
         self.client.force_authenticate(self.seller)
         return self.client.post("/api/restaurant/ads", data, format="json")

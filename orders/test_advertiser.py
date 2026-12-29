@@ -35,6 +35,42 @@ class AdvertiserTests(TestCase):
         self.assertEqual(ad.advertiser.owner, self.users[0])
         return ad
 
+    def test_cover_lifecycle(self):
+        from tempfile import TemporaryDirectory
+        from io import BytesIO
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.core.files.storage import default_storage
+        self.create()
+        def send(content):
+            return self.client.post(self.endpoint, {"action": "cover", "cover":
+                SimpleUploadedFile("cover.png", content, "image/png")}, format="multipart")
+        with TemporaryDirectory() as root, override_settings(MEDIA_ROOT=root):
+            for size in [(2200, 1100), (400, 900)]:
+                buffer = BytesIO()
+                Image.new("RGB", size).save(buffer, "PNG")
+                with self.captureOnCommitCallbacks(execute=True):
+                    result = send(buffer.getvalue())
+                self.assertEqual(result.status_code, 200, result.content)
+                self.assertIn("ads-covers/", result.json()["coverUrl"])
+                photo = Advertiser.objects.get().ads_cover
+                with photo.open() as file, Image.open(file) as saved:
+                    self.assertEqual(saved.size, (1920, 960) if size[0] > 1920 else size)
+                if size[0] > 1920:
+                    first = photo.name
+                else:
+                    self.assertFalse(default_storage.exists(first))
+            self.assertEqual(send(b"invalid").status_code, 400)
+            self.assertEqual(send(b"x" * 2097153).status_code, 400)
+            self.client.force_authenticate(self.users[1])
+            self.assertEqual(send(buffer.getvalue()).status_code, 409)
+            self.client.force_authenticate(self.users[0])
+            self.assertEqual(self.client.get(self.endpoint).json()["coverUrl"], result.json()["coverUrl"])
+            with self.captureOnCommitCallbacks(execute=True):
+                removed = self.client.post(self.endpoint, {"action":"remove_cover"}, format="multipart")
+            self.assertEqual(removed.json()["coverUrl"], "")
+            self.assertFalse(default_storage.exists(photo.name))
+
     def test_billing(self):
         ad = self.create()
         with patch("orders.views._cashfree_api", return_value=dict(order_id=ad.gateway,
