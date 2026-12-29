@@ -6,6 +6,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
+from django.core.validators import RegexValidator
 from django.db import models
 from django.utils import timezone
 
@@ -64,6 +65,9 @@ class Restaurant(models.Model):
     )
     name = models.CharField(max_length=160)
     owner_name = models.CharField(max_length=160, blank=True)
+    fssai_number = models.CharField(max_length=14, blank=True, validators=[
+        RegexValidator(r"\A[0-9]{14}\Z", "Enter exactly 14 digits.")
+    ])
     email = models.EmailField(unique=True)
     registration_number = models.CharField(
         max_length=32,
@@ -112,6 +116,30 @@ class Restaurant(models.Model):
     delivery_time = models.CharField(max_length=40, default="30–45 min")
     order_notifications = models.BooleanField(default=True)
     order_sound = models.BooleanField(default=True)
+    order_mode = models.CharField(
+        max_length=8, default="both",
+        choices=[("both", "Pickup and delivery"), ("pickup", "Pickup only"), ("delivery", "Delivery only")],
+    )
+    pickup_commission_percent = models.DecimalField(
+        max_digits=5, decimal_places=2, null=True, blank=True,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        help_text="Restaurant commission (%). Blank uses base rate. Explicit 0 waives the minimum too.",
+    )
+    pickup_processing_fee = models.DecimalField(
+        max_digits=8, decimal_places=2, null=True, blank=True,
+        validators=[MinValueValidator(0)],
+        help_text="Customer fee per order (INR). Replaces the global platform fee. Blank inherits it.",
+    )
+    delivery_commission_percent = models.DecimalField(
+        max_digits=5, decimal_places=2, null=True, blank=True,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        help_text="Restaurant commission (%). Blank uses base rate. Explicit 0 waives the minimum too.",
+    )
+    delivery_processing_fee = models.DecimalField(
+        max_digits=8, decimal_places=2, null=True, blank=True,
+        validators=[MinValueValidator(0)],
+        help_text="Customer fee per order (INR). Replaces the global platform fee. Blank inherits it.",
+    )
     commission_percentage = models.DecimalField(
         max_digits=5,
         decimal_places=2,
@@ -157,7 +185,12 @@ class Restaurant(models.Model):
 
     def clean(self):
         errors = {}
-        if self.commission_percentage > self.max_commission_percentage:
+        for field in ("pickup_commission_percent", "delivery_commission_percent"):
+            rate = getattr(self, field)
+            if rate is not None and self.max_commission_percentage is not None and rate > self.max_commission_percentage:
+                errors[field] = "Commission cannot exceed the approved maximum."
+        if (self.commission_percentage is not None and self.max_commission_percentage is not None
+                and self.commission_percentage > self.max_commission_percentage):
             errors["commission_percentage"] = (
                 "Commission cannot exceed the approved maximum."
             )

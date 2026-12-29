@@ -37,6 +37,29 @@ class NotificationTests(TestCase):
             commission_percentage=10, commission_amount=10, confirmation_code="9988", **fields,
         )
 
+    def test_phone_alerts_show_status_without_private_details(self):
+        from .push import push_data
+
+        order = self.order(status="placed", gateway_payment_status="success")
+        def body(user, kind):
+            notice = Notice.objects.get(order=order, recipient=user, kind=kind)
+            return push_data(notice)["statusText"]
+
+        self.assertEqual(body(self.owner, "placed"), "New order received")
+        self.assertEqual(body(self.customer, "placed"), "Order placed")
+        for status, text in (
+            (Order.Status.ACCEPTED, "Order accepted by the restaurant"),
+            (Order.Status.PREPARING, "Your order is being prepared"),
+            (Order.Status.READY_FOR_PICKUP, "Your order is ready for the delivery partner"),
+            (Order.Status.OUT_FOR_DELIVERY, "Your order is on the way"),
+            (Order.Status.COMPLETED, "Order completed"),
+        ):
+            order.status = status
+            order.save(update_fields=["status"])
+            self.assertEqual(body(self.customer, status), text)
+        private = record(self.customer.pk, "other", "offer", "Private details")
+        self.assertNotIn("statusText", push_data(private))
+
     def test_payment_gate_and_retries(self):
         order = self.order(status="payment_pending", gateway_payment_status="pending")
         self.assertFalse(Notice.objects.exists())
@@ -94,6 +117,53 @@ class NotificationTests(TestCase):
         nearby_orders(now)
         nearby_orders(now)
         self.assertEqual(Notice.objects.filter(recipient=self.driver).count(), 1)
+
+    def test_weekly_offers_and_unique_click(self):
+        from .push import push_data
+        url = "/api/notifications"
+        post = lambda **data: self.client.post(url, data, format="json")
+        self.assertEqual(post(action="offers", city="Gaur", pin="12").status_code, 400)
+        post(action="offers", city="Gaur", pin="272163")
+        now = timezone.now()
+        for pin in ["272163", "222222"]:
+            Campaign.objects.create(pin=pin, title="Lunch", message="Menu", scheduled=now,
+                                    link="/menu", enabled=True, weekly=True)
+        campaigns(now)
+        campaigns(now)
+        first = Notice.objects.get()
+        self.assertEqual(push_data(first)["offerTitle"], "Lunch")
+        for _ in range(2):
+            self.assertEqual(post(action="click", id=first.pk).json()["link"], "/menu")
+        self.assertEqual(Notice.objects.filter(clicked__isnull=False).count(), 1)
+        campaigns(now+timedelta(days=7))
+        self.assertEqual(Notice.objects.count(), 2)
+        post(action="offers", city="")
+        campaigns(now+timedelta(days=14))
+        self.assertEqual(Notice.objects.count(), 2)
+
+    @override_settings(NOTIFICATIONS_PUSH_ENABLED=True)
+    @patch("notifications.push.firebase_app")
+    @patch("firebase_admin.messaging.send")
+    def test_unsubscribe_stops_queued_push(self, send, app):
+        url = "/api/notifications"
+        self.client.post(url, {"action":"offers", "city":"Gaur"}, format="json")
+        Device.objects.create(user=self.customer, fingerprint="fake", token="fake")
+        Campaign.objects.create(message="Sale", enabled=True)
+        campaigns(timezone.now())
+        self.assertEqual(Delivery.objects.count(), 1)
+        self.client.post(url, {"action":"offers", "city":""}, format="json")
+        send_pending(timezone.now())
+        send.assert_not_called()
+        self.assertFalse(Delivery.objects.exists())
+
+    def test_inactive_buyer_filter(self):
+        self.client.post("/api/notifications", {"action":"offers", "city":"Gaur"}, format="json")
+        order = self.order(status=Order.Status.COMPLETED)
+        for age in [1, 20]:
+            Order.objects.filter(pk=order.pk).update(created_at=timezone.now()-timedelta(days=age))
+            Campaign.objects.create(message=str(age), enabled=True, inactive_days=14)
+            campaigns(timezone.now())
+        self.assertEqual(Notice.objects.get(kind="offer").message, "20")
 
     def test_campaign_is_opt_in_and_city_scoped(self):
         Campaign.objects.create(city="Basti", message="Offer A", enabled=True)

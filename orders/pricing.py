@@ -54,20 +54,28 @@ def _delivery_option_quote(option, item_total):
     }
 
 
-def quote_order(restaurant, item_total, order_type, delivery_option=""):
+def quote_order(restaurant, item_total, order_type, delivery_option="", *, preview=False):
     item_total = money(item_total)
     if item_total <= 0:
         raise ValidationError("Cart total must be greater than zero.")
     if order_type not in {"pickup", "delivery"}:
         raise ValidationError("Order type must be pickup or delivery.")
-    if restaurant.commission_percentage > restaurant.max_commission_percentage:
+    mode = restaurant.order_mode
+    if mode not in ("both", order_type):
+        if not preview or mode not in ("pickup", "delivery"):
+            raise ValidationError("This restaurant does not support the selected order type.")
+        order_type = mode
+        delivery_option = ""
+    override = getattr(restaurant, f"{order_type}_commission_percent")
+    rate = restaurant.commission_percentage if override is None else override
+    if not 0 <= rate <= min(restaurant.max_commission_percentage, 100):
         raise ValidationError("Restaurant commission exceeds its approved maximum.")
 
     settings_row = PricingSettings.current()
     commission = money(
         max(
-            settings_row.minimum_commission,
-            item_total * restaurant.commission_percentage / Decimal("100"),
+            Decimal("0") if override == 0 else settings_row.minimum_commission,
+            item_total * rate / Decimal("100"),
         )
     )
     commission = min(commission, item_total)
@@ -82,11 +90,15 @@ def quote_order(restaurant, item_total, order_type, delivery_option=""):
             DeliverySpeedOption.Code.SLOW,
             DeliverySpeedOption.Code.FREE_SLOT,
         )
-        if code in enabled_options
+        if mode != "pickup" and code in enabled_options
     ]
     selected_option = None
     selected_option_quote = None
     if order_type == "delivery":
+        if preview and not delivery_option and delivery_options:
+            delivery_option = delivery_options[0]["code"]
+        if not delivery_options:
+            raise ValidationError("Home delivery is currently unavailable for this restaurant.")
         if not isinstance(delivery_option, str) or not delivery_option:
             raise ValidationError("Choose a delivery speed.")
         selected_option = enabled_options.get(delivery_option)
@@ -104,6 +116,11 @@ def quote_order(restaurant, item_total, order_type, delivery_option=""):
         if order_type == "delivery"
         else settings_row.pickup_platform_fee
     )
+    fee = getattr(restaurant, f"{order_type}_processing_fee")
+    if fee is not None:
+        if fee < 0:
+            raise ValidationError("Invalid processing fee.")
+        platform_fee = money(fee)
     customer_total = money(item_total + delivery_fee + platform_fee)
     restaurant_payout = money(item_total - commission)
     online_payment_amount = money(commission + delivery_fee + platform_fee)
@@ -111,7 +128,8 @@ def quote_order(restaurant, item_total, order_type, delivery_option=""):
     return {
         "orderType": order_type,
         "itemTotal": item_total,
-        "commissionPercentage": restaurant.commission_percentage,
+        "commissionPercentage": rate,
+        "orderMode": mode,
         "commissionAmount": commission,
         "deliveryFee": delivery_fee,
         "deliveryOption": selected_option.code if selected_option else "",

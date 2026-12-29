@@ -21,7 +21,10 @@ from django.core.validators import validate_email
 from django.core.validators import URLValidator
 from django.db import transaction
 from django.db import IntegrityError
-from django.db.models import Count, F, Q, Sum
+from django.db.models import Count, F, Q, Sum, Case, When, Value, Avg
+from django.db.models.functions import Lower, Cast, Substr
+from django.db.models import CharField
+from django.core.cache import cache
 from django.http import HttpResponse, JsonResponse
 from django.http.multipartparser import MultiPartParser
 from django.shortcuts import get_object_or_404
@@ -361,6 +364,12 @@ def _nearby_restaurants(request, location, *, for_menu=False):
     )
     if for_menu:
         restaurants = restaurants.only("id", "name", "latitude", "longitude")
+    elif "page" in request.GET:
+        fields = ["id", "name", "latitude", "longitude", "rating", "created_at",
+                  "market", "nearby_landmark", "city", "pincode"]
+        if request.GET.get("shopSearch"):
+            fields.append("address")
+        restaurants = restaurants.only(*fields)
     distances = {}
     if location["latitude"] is not None:
         latitude = location["latitude"]
@@ -712,6 +721,32 @@ def delivery_register(request):
     )
 
 
+CERTIFICATE_ISSUER = "Ramjicart   |   Udyam: UDYAM-UP-16-0053221   |   FSSAI Registration (Retailer): 22726203000516"
+
+
+def _partner_qr(restaurant):
+    from urllib.parse import urlencode
+
+    url = "https://ramjicart.in/certificate_verification.html?" + urlencode(
+        {"registrationNumber": restaurant.registration_number}
+    )
+    buffer = BytesIO()
+    qrcode.make(url, box_size=8, border=4).save(buffer, format="PNG")
+    buffer.seek(0)
+    return buffer
+
+
+def _partner_details(restaurant):
+    return [
+        {"label": label, "value": " ".join(value.split())}
+        for label, value in (
+            ("Restaurant owner", restaurant.owner_name),
+            ("Restaurant address", restaurant.address),
+            ("Restaurant FSSAI", restaurant.fssai_number),
+        ) if value.strip()
+    ]
+
+
 @require_GET
 def restaurant_certificate(request):
     restaurant, error = _restaurant_for_request(request)
@@ -729,6 +764,9 @@ def restaurant_certificate(request):
     return JsonResponse(
         {
             "restaurantName": restaurant.name,
+            "partnerDetails": _partner_details(restaurant),
+            "qrPng": base64.b64encode(_partner_qr(restaurant).getvalue()).decode("ascii"),
+            "issuerDetails": CERTIFICATE_ISSUER,
             "registrationNumber": restaurant.registration_number,
             "issuedOn": timezone.localtime(
                 restaurant.certificate_issued_at
@@ -791,7 +829,7 @@ def restaurant_certificate_download(request):
     pdf.drawString(brand_x + 56, page_height - 52, "RAMJICART")
     pdf.setFillColor(orange)
     pdf.setFont("Helvetica-Bold", 8)
-    pdf.drawString(brand_x + 56, page_height - 66, "RAMJICART")
+    pdf.drawString(brand_x + 56, page_height - 66, "FOOD & GROCERY")
 
     pdf.setFillColor(navy)
     pdf.setFont("Times-Bold", 28)
@@ -805,7 +843,7 @@ def restaurant_certificate_download(request):
     pdf.drawCentredString(page_width / 2, page_height - 164, "This is to certify that")
     name = str(restaurant.name).encode("cp1252", "replace").decode("cp1252")
     name_size = 27
-    while name_size > 16 and stringWidth(name, "Times-Bold", name_size) > page_width - 160:
+    while name_size > 6 and stringWidth(name, "Times-Bold", name_size) > page_width - 160:
         name_size -= 1
     pdf.setFillColor(orange)
     pdf.setFont("Times-Bold", name_size)
@@ -833,7 +871,7 @@ def restaurant_certificate_download(request):
     issued_on = timezone.localtime(restaurant.certificate_issued_at).date()
     detail_y, detail_h, detail_w = page_height - 326, 52, 310
     for x, label, value, accent in (
-        (88, "REGISTRATION NO.", restaurant.registration_number, orange),
+        (88, "RAMJICART PARTNER ID", restaurant.registration_number, orange),
         (page_width - 88 - detail_w, "DATE OF ISSUE", f"{issued_on.day} {issued_on:%B %Y}", cyan),
     ):
         pdf.setFillColor(HexColor("#ffffff"))
@@ -848,6 +886,28 @@ def restaurant_certificate_download(request):
         pdf.setFont("Helvetica-Bold", 13)
         display_value = str(value).encode("cp1252", "replace").decode("cp1252")
         pdf.drawString(x + 16, detail_y + 14, display_value)
+
+    pdf.setFillColor(HexColor("#f0f4f8"))
+    pdf.roundRect(74, 193, page_width - 148, 70, 7, stroke=0, fill=1)
+    for i, detail in enumerate(_partner_details(restaurant)):
+        y = 247 - 18 * i
+        pdf.setFillColor(navy)
+        pdf.setFont("Helvetica-Bold", 10)
+        pdf.drawString(88, y, detail["label"])
+        value = detail["value"]
+        size = 11
+        while size > 8 and stringWidth(value, "Helvetica", size) > 530:
+            size -= 1
+        if stringWidth(value, "Helvetica", size) > 530:
+            from reportlab.lib.utils import simpleSplit
+            parts = simpleSplit(value, "Helvetica", size, 530)
+            if len(parts) > 2:
+                parts[1] = parts[1][:-4] + "..."
+        else:
+            parts = [value]
+        pdf.setFont("Helvetica", size)
+        for j, part in enumerate(parts[:2]):
+            pdf.drawString(216, y - j * 9, part)
 
     photo_x, photo_y, photo_size = 78, 82, 70
     pdf.saveState()
@@ -883,17 +943,12 @@ def restaurant_certificate_download(request):
     pdf.line(badge_x - 5, badge_y - 13, badge_x + 19, badge_y + 15)
     pdf.setFillColor(orange)
     pdf.setFont("Helvetica-Bold", 8)
-    pdf.drawCentredString(badge_x, badge_y - 53, "VERIFIED")
+    pdf.drawCentredString(badge_x, badge_y - 53, "RAMJICART PARTNER")
+    pdf.setFillColor(navy)
+    pdf.setFont("Helvetica-Bold", 7)
+    pdf.drawCentredString(badge_x, badge_y + 20, "RAMJICART")
 
-    verification_url = request.build_absolute_uri(
-        reverse("verify-certificate", kwargs={"registration_number": restaurant.registration_number})
-    )
-    qr = qrcode.QRCode(box_size=8, border=2)
-    qr.add_data(verification_url)
-    qr.make(fit=True)
-    qr_buffer = BytesIO()
-    qr.make_image(fill_color="black", back_color="white").save(qr_buffer, format="PNG")
-    qr_buffer.seek(0)
+    qr_buffer = _partner_qr(restaurant)
     qr_size, qr_x, qr_y = 90, page_width - 178, 91
     pdf.drawImage(ImageReader(qr_buffer), qr_x, qr_y, qr_size, qr_size, preserveAspectRatio=True, anchor="c")
     pdf.setFillColor(navy)
@@ -904,8 +959,8 @@ def restaurant_certificate_download(request):
     pdf.drawCentredString(qr_x + qr_size / 2, qr_y - 23, "Live certificate verification")
 
     pdf.setFillColor(muted)
-    pdf.setFont("Helvetica", 8)
-    pdf.drawCentredString(page_width / 2, 43, "Scan the QR code to confirm this certificate's authenticity and registration status.")
+    pdf.setFont("Helvetica-Bold", 9)
+    pdf.drawCentredString(page_width / 2, 43, CERTIFICATE_ISSUER)
     pdf.showPage()
     pdf.save()
 
@@ -936,6 +991,7 @@ def verify_certificate(request, registration_number):
     return JsonResponse(
         {
             "verified": verified,
+            "issuerDetails": CERTIFICATE_ISSUER if verified else "",
             "registrationNumber": restaurant.registration_number,
             "restaurantName": restaurant.name,
             "issuedOn": (
@@ -1057,6 +1113,30 @@ def category_detail(request, slug):
     foods = Food.objects.filter(
         category=category, available=True, restaurant__approved=True,
     ).select_related("restaurant", "category").prefetch_related("images").order_by("restaurant__name", "name")
+    meta = {}
+    if "page" in request.GET:
+        query = request.GET.get("search", "").strip()
+        if query:
+            foods = foods.filter(Q(name__icontains=query) | Q(description__icontains=query) | Q(restaurant__name__icontains=query))
+        if request.GET.get("veg") == "veg" and _is_non_veg_category(category.name):
+            foods = foods.none()
+        if request.GET.get("open") == "open":
+            foods = foods.filter(restaurant_id__in=_accepting_restaurant_ids())
+        rating = request.GET.get("rating")
+        if rating and rating != "all":
+            try:
+                score = Decimal(rating)
+                if not score.is_finite() or not 0 <= score <= 5:
+                    return _error("Invalid rating.")
+                foods = foods.filter(restaurant__rating__gte=score)
+            except ArithmeticError:
+                return _error("Invalid rating.")
+        ordering = ["restaurant__name", "restaurant_id", "name", "pk"]
+        if request.GET.get("sort") == "rating":
+            ordering.insert(0, F("restaurant__rating").desc(nulls_last=True))
+        elif request.GET.get("sort") == "price":
+            ordering.insert(2, "price")
+        foods, meta = _page(request, foods.order_by(*ordering), 20)
     restaurants = {}
     for food in foods:
         restaurant = food.restaurant
@@ -1086,6 +1166,7 @@ def category_detail(request, slug):
         "category": {"id": category.id, "name": category.name, "slug": category.slug,
                       "icon": category.icon, "color": category.color,
                       "isActive": category.is_active, "sortOrder": category.sort_order},
+        **meta,
         "shops": list(restaurants.values()),
     })
 
@@ -1105,6 +1186,55 @@ def _is_non_veg_category(name):
 
 def _order_public_number(order):
     return str(order.id).split("-")[0].upper()
+
+
+def _page(request, rows, size):
+    """Older clients expect the full collection. New clients opt into bounded pages."""
+    if "page" not in request.GET:
+        return rows, {}
+    raw = request.GET.get("page", "")
+    page = max(1, int(raw)) if raw.isdecimal() and len(raw) <= 7 else 1
+    start = (page - 1) * size
+    batch = list(rows[start:start + size + 1])
+    return batch[:size], {"nextPage": page + 1 if len(batch) > size else None}
+
+
+def _rank_shops(shops, distances, location_key):
+    # Use a common cache across locations, without customer identifiers.
+    stats = cache.get("shop-performance-v1")
+    if stats is None:
+        stats = {}
+        recent = Order.objects.filter(
+            created_at__gte=timezone.now() - timedelta(days=30),
+            status__in=[Order.Status.COMPLETED, Order.Status.CANCELLED],
+        ).order_by().values("restaurant_id").annotate(
+            done=Count("pk", filter=Q(status=Order.Status.COMPLETED)),
+            total=Count("pk"),
+            minutes=Avg("preparing_minutes", filter=Q(status=Order.Status.COMPLETED)),
+        )
+        for row in recent:
+            done = row["done"]
+            # Preparation minutes are estimates, not measured delivery times.
+            stats[row["restaurant_id"]] = (
+                15 * min(done / 100, 1)
+                + 15 * max(0, 1 - (row["minutes"] or 30) / 60)
+                + 10 * (done + 5) / (row["total"] + 6)
+            )
+        cache.set("shop-performance-v1", stats, 120)
+    cutoff = timezone.now() - timedelta(days=14)
+    def key(shop):
+        distance = distances.get(shop.pk)
+        if distance is None:
+            matches = location_key(shop)[1:-1]
+            proximity = -sum(m * 2 ** i for i, m in enumerate(reversed(matches))) / max(1, 2 ** len(matches) - 1)
+        else:
+            proximity = max(0, 1 - distance / max(0.01, float(settings.CUSTOMER_DISCOVERY_RADIUS_KM)))
+        rating = float(shop.rating) if shop.rating is not None else 3.5
+        score = 35 * proximity + 4 * min(rating, 5) + stats.get(shop.pk, 15)
+        if shop.created_at >= cutoff:
+            score += 10
+        return (-score, location_key(shop), shop.pk)
+    shops.sort(key=key)
 
 
 def _accepting_restaurant_ids():
@@ -1164,16 +1294,35 @@ def popular_foods(request):
         Order.Status.COMPLETED,
     ]
     # Zero-order items fill any remaining slots in the same query.
-    food_list = list(
-        base_query.annotate(
-            order_count=Sum(
-                "orderitem__quantity",
-                filter=Q(orderitem__order__status__in=confirmed_statuses),
-                default=0,
+    # Cache only IDs, never prices, stock, opening hours or customer data.
+    key = None
+    if request.GET.get("ranked") == "1":
+        from django.core.exceptions import EmptyResultSet
+        try:
+            sql, params = base_query.query.sql_with_params()
+        except EmptyResultSet:
+            return JsonResponse([], safe=False)
+        key = "popular-v1:" + hashlib.sha256(repr((sql, params)).encode()).hexdigest()
+    counts = cache.get(key) if key else None
+    ids = list(counts) if counts is not None else None
+    food_list = list(base_query.filter(pk__in=ids)) if ids else []
+    if ids is None or len(food_list) != len(ids):
+        food_list = list(
+            base_query.annotate(
+                order_count=Sum(
+                    "orderitem__quantity",
+                    filter=Q(orderitem__order__status__in=confirmed_statuses),
+                    default=0,
+                )
             )
+            .order_by("-order_count", "name", "pk")[:4]
         )
-        .order_by("-order_count", "name", "pk")[:4]
-    )
+        if key:
+            cache.set(key, {food.pk: food.order_count for food in food_list}, 60)
+    else:
+        for food in food_list:
+            food.order_count = counts[food.pk]
+        food_list.sort(key=lambda food: ids.index(food.pk))
     food_list.sort(
         key=lambda food: (distances.get(food.restaurant_id, float("inf")), food.name.casefold())
     )
@@ -1265,8 +1414,31 @@ def customer_restaurants(request):
         if not _is_non_veg_category(name):
             categories.setdefault(shop_id, []).append(name)
 
+    meta = {}
+    if "page" in request.GET:
+        all_categories = sorted({label for values in categories.values() for label in values})
+        selected = {x.strip().casefold() for x in request.GET.get("shopCategory", "").split("|") if x.strip()}
+        if selected:
+            restaurant_list = [shop for shop in restaurant_list if any(
+                label.casefold() in selected for label in categories.get(shop.pk, [])
+            )]
+        text = request.GET.get("shopSearch", "").strip().casefold()
+        if text:
+            restaurant_list = [shop for shop in restaurant_list if text in " ".join([
+                shop.name, shop.address, shop.nearby_landmark, shop.market, shop.city,
+                *categories.get(shop.pk, [])
+            ]).casefold()]
+        _rank_shops(restaurant_list, distances, location_sort_key)
+        restaurant_list, meta = _page(request, restaurant_list, 12)
+        meta["categories"] = all_categories
+        # Only hydrate full profiles for the shops in this response.
+        profiles = Restaurant.objects.filter(approved=True, accepting_orders=True).in_bulk(
+            [shop.pk for shop in restaurant_list]
+        )
+        restaurant_list = [profiles[r.pk] for r in restaurant_list if r.pk in profiles]
     return JsonResponse(
         {
+            **meta,
             "restaurants": [
                 {
                     "proximityMatch": (
@@ -1348,23 +1520,29 @@ def foods(request):
         queryset = queryset.filter(category_id=category_id)
     if restaurant_id:
         queryset = queryset.filter(restaurant_id=restaurant_id)
+    meta = {}
+    if "page" in request.GET and restaurant_id:
+        meta["menuCategories"] = list(queryset.order_by().values("category__name").annotate(count=Count("pk")))
+        category = request.GET.get("menuCategory", "")
+        if category:
+            queryset = queryset.filter(category__name=category)
     search = request.GET.get("search", "").strip()
     if search:
         queryset = queryset.filter(
             Q(name__icontains=search)
             | Q(description__icontains=search)
-            | Q(restaurant__name__icontains=search)
+            | (Q(category__name__icontains=search) if restaurant_id else Q(restaurant__name__icontains=search))
         )
-    food_list = list(queryset)
-    if has_coordinates:
-        food_list.sort(
-            key=lambda food: (
-                distances.get(food.restaurant_id, float("inf")),
-                food.name.casefold(),
-            )
-        )
+    if has_coordinates and distances:
+        # Same shop ranking for every item, without hydrating all menu rows.
+        rank = Case(*(When(restaurant_id=pk, then=Value(i))
+                      for i, pk in enumerate(sorted(distances, key=distances.get))),
+                    default=Value(len(distances)))
     else:
-        food_list.sort(key=lambda food: (food.restaurant.name.casefold(), food.name.casefold()))
+        rank = Lower("restaurant__name")
+    queryset = queryset.order_by(rank, Lower("name"), "pk")
+    batch, page_info = _page(request, queryset, 15 if search else 20)
+    food_list = list(batch)
     # Evaluate opening hours once per shop, within this request only.
     open_by_shop = {}
     for food in food_list:
@@ -1410,6 +1588,8 @@ def foods(request):
         }
         for food in food_list
     ]
+    if page_info:
+        return JsonResponse({"foods": data, **page_info, **meta})
     return JsonResponse(data, safe=False)
 
 
@@ -1535,7 +1715,7 @@ def _order_items(data):
     return items
 
 
-def _quote_for_items(data, order_type):
+def _quote_for_items(data, order_type, *, preview=False):
     items = _order_items(data)
     if not items:
         raise ValidationError("Your order is empty or contains unavailable food.")
@@ -1547,6 +1727,7 @@ def _quote_for_items(data, order_type):
         item_total,
         order_type,
         data.get("deliveryOption", ""),
+        preview=preview,
     )
 
 
@@ -1579,7 +1760,7 @@ def checkout_quote(request):
     try:
         data = _json_body(request)
         order_type = data.get("orderType", "")
-        _, _, quote = _quote_for_items(data, order_type)
+        _, _, quote = _quote_for_items(data, order_type, preview=data.get("autoSelectMode") is True)
         from .rewards import discount
         if (data.get("coinBlocks") or data.get("coupon")) and "rewards" in website_state(request)["pausedFeatures"]:
             return _error("Rewards are paused. Refresh checkout without a discount.", 409)
@@ -1593,8 +1774,19 @@ def checkout_quote(request):
     return JsonResponse(_quote_json_data(quote))
 
 
-def _checkout_retry(order, fingerprint):
-    if order.checkout_hash != fingerprint:
+def _matching_checkout(customer, key, fingerprint):
+    orders = Order.objects.filter(customer=customer)
+    previous = orders.filter(checkout_key=key).first()
+    if previous:
+        return previous
+    # Independent tabs generate different keys for the same checkout.
+    return orders.filter(
+        checkout_hash=fingerprint, created_at__gte=timezone.now() - timedelta(seconds=30),
+    ).exclude(status__in=[Order.Status.CANCELLED, Order.Status.PAYMENT_FAILED]).order_by("-created_at").first()
+
+
+def _checkout_retry(order, fingerprint, legacy_hash):
+    if order.checkout_hash not in (fingerprint, legacy_hash):
         return _error("Checkout details changed. Review the order.", 409)
     if order.status in (Order.Status.CANCELLED, Order.Status.PAYMENT_FAILED):
         return JsonResponse({"detail": "This checkout closed. Please place a new order.", "closed": True}, status=409)
@@ -1620,11 +1812,15 @@ def create_order(request):
         data = _json_body(request)
         key = uuid.UUID(str(data["checkoutKey"])) if "checkoutKey" in data else None
         expected_online = data.pop("expectOnline", None)
-        fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest() if key else ""
+        fingerprint = ""
         if key:
-            previous = Order.objects.filter(customer=request.user, checkout_key=key).first()
+            # Keep retries of checkouts created before this change working.
+            legacy_hash = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+            data.pop("checkoutKey")
+            fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+            previous = _matching_checkout(request.user, key, fingerprint)
             if previous:
-                return _checkout_retry(previous, fingerprint)
+                return _checkout_retry(previous, fingerprint, legacy_hash)
         disabled = website_state(request)["pausedFeatures"]
         online = settings.CASHFREE_ENABLED and "payment" not in disabled
         if ((expected_online is not None and expected_online is not online) or
@@ -1644,9 +1840,11 @@ def create_order(request):
     except PricingSettings.DoesNotExist:
         return _error("Pricing could not be loaded. Please try again.", 503)
 
-    if any(data.get(k, quote[k]) != _quote_json_data(quote[k]) for k in
+    if any(k in data and data[k] != _quote_json_data(quote[k]) for k in
            ("scheduledDate", "customerTotal", "gatewayAmount")):
         return _error("Price or slot changed. Refresh checkout and review the total.", 409)
+    # A fully waived fee has no online portion to collect.
+    online = online and quote["gatewayAmount"] > 0
     is_delivery = order_type == Order.OrderType.DELIVERY
     delivery_address = str(data.get("deliveryAddress") or "").strip() if is_delivery else ""
     try:
@@ -1667,6 +1865,12 @@ def create_order(request):
 
     try:
         with transaction.atomic():
+            if key:
+                # Serialize this customer's check and insert, even when no order exists yet.
+                AccountProfile.objects.select_for_update().only("pk").get(pk=profile.pk)
+                previous = _matching_checkout(request.user, key, fingerprint)
+                if previous:
+                    return _checkout_retry(previous, fingerprint, legacy_hash)
             quantity_by_food = {}
             for food, quantity, *_options in items:
                 quantity_by_food[food.pk] = quantity_by_food.get(
@@ -1770,7 +1974,7 @@ def create_order(request):
     except IntegrityError:
         previous = Order.objects.filter(customer=request.user, checkout_key=key).first() if key else None
         if previous:
-            return _checkout_retry(previous, fingerprint)
+            return _checkout_retry(previous, fingerprint, legacy_hash)
         raise
     except ValidationError as error:
         return _error(" ".join(error.messages), 409)
@@ -2511,6 +2715,12 @@ def restaurant_reports(request):
     ).exclude(status__in=[Order.Status.PAYMENT_PENDING, Order.Status.PAYMENT_FAILED]).order_by("-created_at")
     completed = orders.filter(status=Order.Status.COMPLETED)
     totals = completed.aggregate(sales=Sum("item_total"), count=Count("pk"))
+    report_meta = {}
+    report_rows = orders.only("id", "daily_order_number", "customer_name", "created_at", "item_total")
+    if "page" in request.GET and request.GET.get("format", "").lower() not in ("pdf", "csv"):
+        report_rows, report_meta = _page(request, report_rows.order_by("-created_at", "-pk"), 25)
+    else:
+        report_rows = report_rows.iterator(chunk_size=500)
     rows = [
         {
             "orderNumber": _order_public_number(order),
@@ -2519,7 +2729,7 @@ def restaurant_reports(request):
             "date": timezone.localtime(order.created_at).strftime("%Y-%m-%d %H:%M"),
             "itemSales": float(order.item_total),
         }
-        for order in orders.only("id", "daily_order_number", "customer_name", "created_at", "item_total").iterator(chunk_size=500)
+        for order in report_rows
     ]
     output_format = request.GET.get("format", "").lower()
     if output_format == "pdf":
@@ -2593,7 +2803,8 @@ def restaurant_reports(request):
     return JsonResponse({
         "startDate": start_date.isoformat(),
         "endDate": end_date.isoformat(),
-        "orderCount": len(rows),
+        **report_meta,
+        "orderCount": orders.count() if report_meta else len(rows),
         "completedOrders": totals["count"],
         "itemSales": float(totals["sales"] or 0),
         "orders": rows,
@@ -3150,11 +3361,36 @@ def restaurant_orders(request):
         .order_by("-created_at")
     )
     result = {}
+    if "page" in request.GET:
+        archived = Q(status__in=[Order.Status.COMPLETED, Order.Status.CANCELLED])
+        start, end = _day_bounds(timezone.localdate())
+        result["stats"] = orders.aggregate(
+            total=Count("pk"), completed=Count("pk", filter=Q(status=Order.Status.COMPLETED)),
+            today=Count("pk", filter=Q(created_at__gte=start, created_at__lt=end)),
+        )
+        # Search the entire archive, never filter active orders out of the notification feed.
+        archive = orders.filter(archived)
+        status = request.GET.get("historyStatus", "all")
+        if status != "all":
+            archive = archive.filter(status=status)
+        search = request.GET.get("historySearch", "").strip()[:160]
+        if search:
+            match = Q(public_id__icontains=search) | Q(day_number__icontains=search)
+            if request.GET.get("includeCustomer") == "1":
+                match |= Q(customer_name__icontains=search)
+            archive = archive.annotate(
+                public_id=Substr(Cast("pk", CharField()), 1, 8),
+                day_number=Cast("daily_order_number", CharField()),
+            ).filter(match)
+        history, meta = _page(request, archive.order_by("-created_at", "-pk").values_list("pk", flat=True), 20)
+        result.update(meta)
+        orders = orders.filter(~archived | Q(pk__in=history)).order_by("-created_at", "-pk")
     if "revision" in request.GET:
         # Track mutable order state without loading every line item on idle polls.
         fields = ("pk", "status", "preparing_minutes", "accepted_at", "refund_status", "rejection_reason")
         digest = hashlib.sha256(str((restaurant.pk, timezone.localdate(), restaurant.latitude,
                                      restaurant.longitude)).encode())
+        digest.update(repr(result).encode())
         for row in orders.prefetch_related(None).order_by("pk").values_list(*fields).iterator():
             digest.update(repr(row).encode())
         result["revision"] = digest.hexdigest()
@@ -3826,8 +4062,17 @@ def customer_order_history(request):
         .prefetch_related("items")
         .order_by("-created_at")
     )
+    if "page" in request.GET:
+        past = Q(status__in=[Order.Status.COMPLETED, Order.Status.CANCELLED, Order.Status.PAYMENT_FAILED])
+        if request.GET.get("group") == "past":
+            orders = orders.filter(past)
+        elif request.GET.get("group") == "active":
+            orders = orders.exclude(past)
+        orders = orders.order_by("-created_at", "-pk")
+    orders, meta = _page(request, orders, 10)
     return JsonResponse(
         {
+            **meta,
             "orders": [
                 {
                     "id": str(order.id),

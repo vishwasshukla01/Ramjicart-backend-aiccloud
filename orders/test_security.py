@@ -77,3 +77,27 @@ class BrowserSessionTests(TestCase):
         credentials["otp_device"] = device.persistent_id
         self.assertEqual(self.client.post(reverse("admin:login"), credentials).status_code, 302)
         self.assertEqual(self.client.get(reverse("admin:index")).status_code, 200)
+
+
+@override_settings(DEBUG=False, APPEND_SLASH=True)
+class AdminRouteTests(TestCase):
+    def test_admin_and_reports(self):
+        root = reverse("admin:index")
+        self.assertEqual(reverse("company"), root + "company/")
+        self.assertEqual(reverse("sales"), root + "sales/")
+        for path in (root, reverse("company"), reverse("sales")):
+            response = self.client.get(path, secure=True)
+            self.assertEqual(response.status_code, 302)
+            self.assertTrue(response.url.startswith(reverse("admin:login")))
+        self.assertEqual(self.client.get(root.rstrip("/"), secure=True).status_code, 301)
+        if root != "/admin/":
+            for path in ("/admin", "/admin/", "/admin/login/", "/admin/sales/", "/admin/company/"):
+                self.assertEqual(self.client.get(path, secure=True).status_code, 404)
+
+    def test_private_docs_do_not_disclose_login(self):
+        if settings.PUBLIC_API_DOCS:
+            self.skipTest("Public API docs enabled")
+        for path in ("/api/schema/", "/api/docs/"):
+            response = self.client.get(path, secure=True)
+            self.assertEqual(response.status_code, 404)
+            self.assertNotIn("Location", response)

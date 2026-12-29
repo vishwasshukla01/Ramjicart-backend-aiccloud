@@ -34,11 +34,26 @@ def inbox(request):
             if type(through) is not int or not 0 < through < 2**63:
                 return response({"detail": "Invalid notice."}, 400)
             own.filter(pk__lte=through, read_at=None).update(read_at=timezone.now())
+        elif data.get("action") == "click" and customer:
+            pk = data.get("id")
+            if type(pk) is not int or not 0 < pk < 2**63:
+                return response({"detail": "Invalid offer."}, 400)
+            offer = own.filter(pk=pk, kind="offer", campaign__isnull=False)
+            link = offer.values_list("campaign__link", flat=True).first()
+            if not link:
+                return response({"detail": "Offer unavailable."}, 404)
+            offer.filter(clicked=None).update(clicked=timezone.now(), read_at=timezone.now())
+            return response({"link": link})
         elif data.get("action") == "offers" and customer:
             city = data.get("city")
             if not isinstance(city, str) or len(city) > 100:
                 return response({"detail": "Invalid city."}, 400)
-            Preference.objects.update_or_create(user=request.user, defaults={"offer_city": city.strip().lower()})
+            import re
+            pin = data.get("pin", "")
+            if not isinstance(pin, str) or (pin and not re.fullmatch(r"[1-9][0-9]{5}", pin)):
+                return response({"detail": "Invalid PIN."}, 400)
+            Preference.objects.update_or_create(user=request.user, defaults={
+                "offer_city": city.strip().lower(), "offer_pin": pin if city.strip() else ""})
         else:
             return response({"detail": "Unknown action."}, 400)
     if request.method == "GET" and request.query_params.get("summary") == "1":
@@ -49,10 +64,11 @@ def inbox(request):
         if not before.isascii() or not before.isdigit() or len(before) > 18:
             return response({"detail": "Invalid cursor."}, 400)
         rows = rows.filter(pk__lt=int(before))
-    items = list(rows.values("id", "message", "kind", "created", "read_at")[:31])
+    items = list(rows.values("id", "message", "kind", "created", "read_at", "campaign__title", "campaign__image")[:31])
     return response({
         "items": items[:30], "more": len(items) > 30, "unread": own.filter(read_at=None).count(),
         "city": Preference.objects.filter(user=request.user).values_list("offer_city", flat=True).first() or "",
+        "pin": Preference.objects.filter(user=request.user).values_list("offer_pin", flat=True).first() or "",
         "canSubscribe": customer,
         "push": settings.NOTIFICATIONS_PUSH_ENABLED,
     })

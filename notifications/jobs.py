@@ -49,18 +49,33 @@ def reminders(now):
 
 
 def campaigns(now):
-    for pk in Campaign.objects.filter(enabled=True, scheduled__lte=now, processed=None).values_list("pk", flat=True):
+    for pk in Campaign.objects.filter(enabled=True, scheduled__lte=now).values_list("pk", flat=True):
         with transaction.atomic():
             campaign = Campaign.objects.select_for_update().filter(
-                pk=pk, enabled=True, processed=None, scheduled__lte=now,
+                pk=pk, enabled=True, scheduled__lte=now,
             ).first()
-            if not campaign or not campaign.city.strip():
+            if not campaign or (campaign.processed and not campaign.weekly):
                 continue
             users = Preference.objects.filter(
-                offer_city=campaign.city.strip().lower(), user__is_active=True,
-                user__account_profile__role=AccountProfile.Role.CUSTOMER,
-            ).values_list("user_id", flat=True)
-            for user in users.iterator():
-                record(user, f"campaign:{pk}", "offer", campaign.message)
+                user__is_active=True, user__account_profile__role=AccountProfile.Role.CUSTOMER,
+                user__account_profile__approved=True,
+            ).exclude(offer_city="")
+            if campaign.city:
+                users = users.filter(offer_city=campaign.city.strip().lower())
+            if campaign.pin:
+                users = users.filter(offer_pin=campaign.pin)
+            if campaign.inactive_days:
+                completed = Order.objects.filter(status=Order.Status.COMPLETED, customer_id__isnull=False)
+                recent = completed.filter(created_at__gte=now-timedelta(days=campaign.inactive_days))
+                users = users.filter(user_id__in=completed.values("customer_id")).exclude(
+                    user_id__in=recent.values("customer_id"))
+            key = f"campaign:{pk}:{int(campaign.scheduled.timestamp())}"
+            for user in users.values_list("user_id", flat=True).iterator():
+                record(user, key, "offer", campaign.message, campaign=campaign)
             campaign.processed = now
-            campaign.save(update_fields=["processed"])
+            if campaign.weekly:
+                week = timedelta(days=7)
+                campaign.scheduled += week * (1 + (now - campaign.scheduled) // week)
+            else:
+                campaign.enabled = False
+            campaign.save(update_fields=["processed", "scheduled", "enabled"])

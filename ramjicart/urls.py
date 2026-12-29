@@ -1,4 +1,8 @@
 import mimetypes
+import os
+import re
+from functools import wraps
+from django.core.exceptions import ImproperlyConfigured
 from django.conf import settings
 import ntpath
 from pathlib import Path
@@ -35,12 +39,12 @@ def api_unknown(_request, unmatched):
     return JsonResponse({"detail": "Not found."}, status=404)
 
 
-def api_not_found(request, _exception):
+def api_not_found(request, exception):
     if request.path.startswith("/api/"):
         return JsonResponse({"detail": "Not found."}, status=404)
     from django.views.defaults import page_not_found
 
-    return page_not_found(request, _exception)
+    return page_not_found(request, exception)
 
 
 @require_safe
@@ -90,16 +94,40 @@ def uploaded_media(request, path):
 
 
 def documentation(view):
-    return view if settings.PUBLIC_API_DOCS else admin.site.admin_view(view)
+    if settings.PUBLIC_API_DOCS:
+        return view
+
+    protected = admin.site.admin_view(view)
+
+    @wraps(view)
+    def private_docs(request, *args, **kwargs):
+        # An anonymous redirect would disclose the private admin path.
+        if not request.user.is_authenticated or not admin.site.has_permission(request):
+            raise Http404
+        return protected(request, *args, **kwargs)
+
+    return private_docs
+
+
+def admin_prefix():
+    slug = os.environ.get("RAMJICART_ADMIN_SLUG")
+    if slug is None:
+        return "admin/"
+    if not re.fullmatch(r"[a-z0-9_-]{24,64}", slug):
+        raise ImproperlyConfigured("RAMJICART_ADMIN_SLUG must be 24-64 lowercase URL-safe characters.")
+    return slug + "/"
+
+
+prefix = admin_prefix()
 
 
 urlpatterns = [
     path("api/notifications", notification_api.inbox),
     path("api/notifications/device", notification_api.device),
     path("media/<path:path>", uploaded_media, name="uploaded-media"),
-    path("admin/company/", admin.site.admin_view(operations.company), name="company"),
-    path("admin/sales/", admin.site.admin_view(operations.sales), name="sales"),
-    path("admin/", admin.site.urls),
+    path(prefix + "company/", admin.site.admin_view(operations.company), name="company"),
+    path(prefix + "sales/", admin.site.admin_view(operations.sales), name="sales"),
+    path(prefix, admin.site.urls),
     path("api/schema/", documentation(SpectacularAPIView.as_view()), name="schema"),
     path("api/docs/", documentation(SpectacularSwaggerView.as_view(url_name="schema")), name="api-docs"),
     path("api/", include("orders.urls")),

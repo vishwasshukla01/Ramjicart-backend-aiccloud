@@ -10,6 +10,8 @@ class Notice(models.Model):
     message = models.CharField(max_length=250)
     order = models.ForeignKey("orders.Order", null=True, on_delete=models.CASCADE)
     created = models.DateTimeField(auto_now_add=True)
+    campaign = models.ForeignKey("Campaign", null=True, on_delete=models.SET_NULL, editable=False)
+    clicked = models.DateTimeField(null=True, editable=False)
     read_at = models.DateTimeField(null=True)
 
     class Meta:
@@ -42,11 +44,29 @@ class Delivery(models.Model):
 
 class Preference(models.Model):
     user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    offer_pin = models.CharField(max_length=6, blank=True)
     offer_city = models.CharField(max_length=100, blank=True, db_index=True)
 
 
 class Campaign(models.Model):
-    city = models.CharField(max_length=100)
+    title = models.CharField(max_length=60, default="Ramjicart")
+    city = models.CharField(max_length=100, blank=True, help_text="Blank includes all subscribed cities.")
+    pin = models.CharField(max_length=6, blank=True, help_text="Optional six-digit subscriber PIN.")
+    inactive_days = models.PositiveSmallIntegerField(default=0, help_text="Only previous buyers with no completed order placed in this many days. 0 includes everyone.")
+    link = models.CharField(max_length=300, default="/", help_text="Ramjicart path starting with /")
+    image = models.URLField(blank=True, max_length=400, help_text="Public HTTPS image URL")
+    weekly = models.BooleanField(default=False, help_text="Repeat every seven days until paused.")
+
+    def clean(self):
+        import re
+        from django.core.exceptions import ValidationError
+        if self.pin and not re.fullmatch(r"[1-9][0-9]{5}", self.pin):
+            raise ValidationError({"pin": "Invalid PIN"})
+        if not re.fullmatch(r"/(?!/)[A-Za-z0-9_./?&=%+#~-]*", self.link) or self.link.startswith("/#offer-"):
+            raise ValidationError({"link": "Use a local page path."})
+        if self.image and not self.image.startswith("https://"):
+            raise ValidationError({"image": "Use HTTPS."})
+
     message = models.CharField(max_length=230)
     scheduled = models.DateTimeField(default=timezone.now)
     enabled = models.BooleanField(default=False)

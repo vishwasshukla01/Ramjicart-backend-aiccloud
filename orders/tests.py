@@ -375,6 +375,52 @@ class DeliveryCartAPITests(TestCase):
         payload.update(overrides)
         return payload
 
+    @override_settings(CASHFREE_ENABLED=False, CACHES={"default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "partner-fee-tests"
+    }})
+    def test_partner_pricing_and_modes(self):
+        self.login_customer()
+        shop = self.restaurant
+        shop.pickup_commission_percent = Decimal("0")
+        shop.delivery_commission_percent = Decimal("8")
+        shop.pickup_processing_fee = Decimal("0")
+        shop.delivery_processing_fee = Decimal("3.50")
+        shop.save()
+        def quote(**changes):
+            return self.client.post("/api/customer/checkout/quote", self.order_payload(**changes), format="json").json()
+        pickup = quote(orderType="pickup")
+        self.assertEqual((pickup["commissionAmount"], pickup["customerTotal"]), (0, 270))
+        delivery = quote()
+        self.assertEqual((delivery["commissionAmount"], delivery["customerTotal"]), (21.6, 293.5))
+        stale = self.order_payload(customerTotal=300, gatewayAmount=43.5)
+        self.assertEqual(self.client.post("/api/customer/orders", stale, format="json").status_code, 409)
+        for mode, blocked in (("pickup", "delivery"), ("delivery", "pickup")):
+            shop.order_mode = mode
+            shop.save()
+            preview = quote(orderType=blocked, deliveryOption="", autoSelectMode=True)
+            self.assertEqual(preview["orderType"], mode)
+            self.assertEqual(bool(preview["deliveryOptions"]), mode == "delivery")
+            denied = self.client.post("/api/customer/orders", self.order_payload(
+                orderType=blocked, autoSelectMode=True), format="json")
+            self.assertEqual(denied.status_code, 400)
+        created = self.client.post("/api/customer/orders", self.order_payload(), format="json")
+        self.assertEqual(created.status_code, 201, created.json())
+        order = Order.objects.get(pk=created.json()["orderId"])
+        self.assertEqual(order.platform_fee, Decimal("3.50"))
+        self.assertEqual(order.commission_percentage, Decimal("8"))
+        self.assertEqual(order.restaurant_payout, Decimal("248.40"))
+        with self.settings(CASHFREE_ENABLED=True):
+            shop.order_mode = "pickup"
+            shop.save()
+            waived = self.client.post("/api/customer/orders", self.order_payload(
+                orderType="pickup", customerTotal=270, gatewayAmount=0), format="json")
+            self.assertEqual(waived.status_code, 201, waived.json())
+            self.assertFalse(waived.json()["paymentRequired"])
+        shop.delivery_commission_percent = Decimal("11")
+        from django.core.exceptions import ValidationError
+        with self.assertRaises(ValidationError):
+            shop.clean()
+
     def test_repeat_order_uses_current_menu_without_reserving_stock(self):
         self.login_customer()
         result = self.client.post("/api/customer/orders", self.order_payload(), format="json")
@@ -423,6 +469,26 @@ class DeliveryCartAPITests(TestCase):
         self.assertEqual(post().status_code, 409)
         self.food.refresh_from_db()
         self.assertEqual(self.food.stock_quantity, 3)
+
+    @override_settings(CASHFREE_ENABLED=False, CACHES={"default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "checkout-tabs"}})
+    def test_two_tabs_share_recent_checkout_only(self):
+        import uuid
+        from datetime import timedelta
+        self.login_customer()
+        def submit():
+            return self.client.post("/api/customer/orders", self.order_payload(
+                checkoutKey=str(uuid.uuid4())), format="json")
+        first = submit()
+        self.assertEqual(first.status_code, 201, first.content)
+        pk = first.json()["orderId"]
+        self.assertEqual(submit().json()["orderId"], pk)
+        self.food.refresh_from_db()
+        self.assertEqual(self.food.stock_quantity, 3)
+        Order.objects.filter(pk=pk).update(created_at=timezone.now()-timedelta(seconds=31))
+        self.assertEqual(submit().status_code, 201)
+        self.food.refresh_from_db()
+        self.assertEqual(self.food.stock_quantity, 1)
 
     def test_scheduled_fee_cutoff_and_stale_date(self):
         from datetime import time, timedelta
@@ -726,6 +792,68 @@ class DeliveryCartAPITests(TestCase):
         self.assertNotIn(outside.id, restaurant_ids)
         self.assertNotIn(missing.id, restaurant_ids)
 
+    def test_bounded_catalog_and_search(self):
+        self.restaurant.city = "PageTown"
+        self.restaurant.save()
+        for n in range(24):
+            Food.objects.create(name=f"Roll {n:02}", restaurant=self.restaurant,
+                                category=self.category, price=10, available=True)
+        for n in range(13):
+            shop = Restaurant.objects.create(name=f"Shop {n}", city="PageTown",
+                approved=True, accepting_orders=True, email=f"r{n}@example.test")
+            Food.objects.create(name="Soup", restaurant=shop, category=self.category, price=12)
+        def get(path):
+            response = self.client.get("/api/customer/" + path)
+            self.assertEqual(response.status_code, 200)
+            return response.json()
+        url = "restaurants?city=PageTown&shopCategory=meals&page="
+        first, second = get(url+"1"), get(url+"2")
+        self.assertEqual(len(first["restaurants"]), 12)
+        self.assertEqual(len(second["restaurants"]), 2)
+        self.assertEqual(len({r["id"] for r in first["restaurants"] + second["restaurants"]}), 14)
+        menu = f"foods?restaurantId={self.restaurant.pk}&page="
+        self.assertEqual(len(get(menu+"1")["foods"]), 20)
+        self.assertEqual(len(get(menu+"2")["foods"]), 5)
+        self.assertEqual(len(get(menu+"1&search=Roll")["foods"]), 15)
+        self.assertEqual(get(menu+"1&search=Roll%2023")["foods"][0]["name"], "Roll 23")
+        self.assertEqual(get("categories/"+self.category.slug+"?page=1")["nextPage"], 2)
+        popular = "foods/popular?city=PageTown&ranked=1"
+        before = get(popular)
+        self.assertEqual(len(before), 4)
+        self.assertEqual(get(popular), before)
+        Food.objects.filter(pk=before[0]["id"]).update(available=False)
+        self.assertNotIn(before[0]["id"], [r["id"] for r in get(popular)])
+        self.assertEqual(get("foods/popular?city=NoShopHere&ranked=1"), [])
+
+    def test_paging_keeps_pending_orders_and_full_totals(self):
+        owner = get_user_model().objects.create_user(username="page-owner")
+        AccountProfile.objects.create(user=owner, role=AccountProfile.Role.RESTAURANT, approved=True)
+        self.restaurant.owner = owner
+        self.restaurant.save()
+        for i in range(26):
+            Order.objects.create(restaurant=self.restaurant, customer=self.customer,
+                status="completed" if i else "placed", customer_name="Sample", customer_phone="000",
+                item_total=100, customer_total=110, restaurant_payout=95, commission_percentage=5,
+                commission_amount=5, order_type="pickup")
+        self.login_customer()
+        path = "/api/customer/orders/history?page=1&group="
+        self.assertEqual(len(self.client.get(path+"past").json()["orders"]), 10)
+        self.assertEqual(len(self.client.get(path+"active").json()["orders"]), 1)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {RefreshToken.for_user(owner).access_token}")
+        url = "/api/restaurant/orders?page=1&revision="
+        first = self.client.get(url).json()
+        self.assertEqual(first["stats"]["total"], 26)
+        self.assertEqual(first["stats"]["completed"], 25)
+        self.assertEqual(len(first["orders"]), 21)
+        self.assertTrue(any(row["status"] == "pending" for row in first["orders"]))
+        self.assertTrue(self.client.get(url+first["revision"]).json()["unchanged"])
+        self.assertEqual(len(self.client.get("/api/restaurant/orders?page=2").json()["orders"]), 6)
+        oldest = Order.objects.filter(status="completed").order_by("created_at").first()
+        searched = self.client.get(url + "&historySearch=" + str(oldest.pk)[:8]).json()
+        self.assertEqual({o["status"] for o in searched["orders"]}, {"completed", "pending"})
+        self.assertEqual(len(searched["orders"]), 2)
+        self.assertEqual(searched["stats"]["total"], 26)
+
     def test_city_mode_keeps_existing_list_shape_and_null_distance(self):
         self.restaurant.city = "Distance City"
         self.restaurant.save(update_fields=["city"])
@@ -1020,6 +1148,9 @@ class DeliveryCartAPITests(TestCase):
             owner=owner,
             name="Test Restaurant",
             email="certificate-restaurant@example.test",
+            owner_name="Sample Owner",
+            address="Sample Street",
+            fssai_number="12345678901234",
             approved=True,
             certificate_issued_at=timezone.now(),
         )
@@ -1045,6 +1176,9 @@ class DeliveryCartAPITests(TestCase):
                 kwargs={"registration_number": restaurant.registration_number},
             ),
         )
+        self.assertEqual([d["value"] for d in response.json()["partnerDetails"]],
+                         ["Sample Owner", "Sample Street", "12345678901234"])
+        self.assertIn("Retailer", response.json()["issuerDetails"])
         download = self.client.get(reverse("restaurant-certificate-download"))
         self.assertEqual(download.status_code, 200)
         self.assertTrue(download.content.startswith(b"%PDF"))

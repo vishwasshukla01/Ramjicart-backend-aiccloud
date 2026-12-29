@@ -25,12 +25,12 @@ MESSAGES = {
 
 
 @transaction.atomic
-def record(user_id, key, kind, message, order=None):
+def record(user_id, key, kind, message, order=None, *, campaign=None):
     if not user_id:
         return
     notice, created = Notice.objects.get_or_create(
         recipient_id=user_id, key=key,
-        defaults={"kind": kind, "message": message, "order": order},
+        defaults={"kind": kind, "message": message, "order": order, "campaign": campaign},
     )
     if created and settings.NOTIFICATIONS_PUSH_ENABLED:
         Delivery.objects.bulk_create([
