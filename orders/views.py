@@ -809,7 +809,7 @@ def restaurant_certificate_download(request):
     pdf.setFillColor(HexColor("#fffdf9"))
     pdf.rect(left, bottom, frame_width, frame_height, stroke=0, fill=1)
     pdf.setStrokeColor(navy)
-    pdf.setLineWidth(6)
+    pdf.setLineWidth(3)
     pdf.rect(left, bottom, frame_width, frame_height, stroke=1, fill=0)
     pdf.setStrokeColor(orange)
     pdf.setLineWidth(0.8)
@@ -820,6 +820,8 @@ def restaurant_certificate_download(request):
     photo_path = static_dir / "headshot_with_R_logo_icon.png"
     signature_path = static_dir / "WhatsApp_Image_2026-10-21_at_9.07.20_PM-removebg-preview.png"
 
+    pdf.saveState()
+    pdf.translate(0, -9)
     brand_x = page_width / 2 - 91
     pdf.drawImage(ImageReader(str(logo_path)), brand_x, page_height - 76, 46, 46, preserveAspectRatio=True, anchor="c", mask="auto")
     pdf.setFillColor(navy)
@@ -828,6 +830,7 @@ def restaurant_certificate_download(request):
     pdf.setFillColor(orange)
     pdf.setFont("Helvetica-Bold", 8)
     pdf.drawString(brand_x + 56, page_height - 66, "FOOD & GROCERY")
+    pdf.restoreState()
 
     pdf.setFillColor(navy)
     pdf.setFont("Times-Bold", 28)
@@ -848,8 +851,7 @@ def restaurant_certificate_download(request):
     pdf.drawCentredString(page_width / 2, page_height - 196, name)
 
     paragraph = (
-        "is an approved restaurant partner of Ramjicart, the food delivery platform operated by Ramjicart. "
-        "This certificate is issued by Vishal Shukla, Chief Executive Officer of Ramjicart."
+        "is an approved restaurant partner on the Ramjicart platform."
     )
     words, line, lines = paragraph.split(), "", []
     for word in words:
@@ -867,10 +869,10 @@ def restaurant_certificate_download(request):
         pdf.drawCentredString(page_width / 2, page_height - 220 - index * 16, paragraph_line)
 
     issued_on = timezone.localtime(restaurant.certificate_issued_at).date()
-    detail_y, detail_h, detail_w = page_height - 326, 52, 310
+    detail_y, detail_h, detail_w = page_height - 310, 52, (page_width - 168) / 2
     for x, label, value, accent in (
-        (88, "RAMJICART PARTNER ID", restaurant.registration_number, orange),
-        (page_width - 88 - detail_w, "DATE OF ISSUE", f"{issued_on.day} {issued_on:%B %Y}", cyan),
+        (74, "RAMJICART PARTNER ID", restaurant.registration_number, orange),
+        (page_width - 74 - detail_w, "DATE OF ISSUE", f"{issued_on.day} {issued_on:%B %Y}", cyan),
     ):
         pdf.setFillColor(HexColor("#ffffff"))
         pdf.setStrokeColor(HexColor("#d8e0e9"))
@@ -886,9 +888,10 @@ def restaurant_certificate_download(request):
         pdf.drawString(x + 16, detail_y + 14, display_value)
 
     pdf.setFillColor(HexColor("#f0f4f8"))
-    pdf.roundRect(74, 193, page_width - 148, 70, 7, stroke=0, fill=1)
-    for i, detail in enumerate(_partner_details(restaurant)):
-        y = 247 - 18 * i
+    details = _partner_details(restaurant)
+    pdf.roundRect(74, 195, page_width - 148, 78, 7, stroke=0, fill=1)
+    for i, detail in enumerate(details):
+        y = 230 + (len(details) - 1) * 11 - 22 * i
         pdf.setFillColor(navy)
         pdf.setFont("Helvetica-Bold", 10)
         pdf.drawString(88, y, detail["label"])
@@ -907,19 +910,37 @@ def restaurant_certificate_download(request):
         for j, part in enumerate(parts[:2]):
             pdf.drawString(216, y - j * 9, part)
 
-    photo_x, photo_y, photo_size = 78, 82, 70
+    photo_x, photo_y, photo_size = 75, 81, 82
+    photo = ImageReader(str(photo_path))
+    width, height = photo.getSize()
+    scale = photo_size / min(width, height)
+    width, height = width * scale, height * scale
     pdf.saveState()
     photo_clip = pdf.beginPath()
-    photo_clip.ellipse(photo_x, photo_y, photo_x + photo_size, photo_y + photo_size)
+    photo_clip.ellipse(photo_x, photo_y, photo_size, photo_size)
     pdf.clipPath(photo_clip, stroke=0, fill=0)
-    pdf.drawImage(ImageReader(str(photo_path)), photo_x, photo_y, photo_size, photo_size, preserveAspectRatio=True, anchor="c", mask="auto")
+    pdf.drawImage(photo, photo_x + (photo_size - width) / 2,
+                  photo_y + (photo_size - height) * .96, width, height, mask="auto")
     pdf.restoreState()
     pdf.setStrokeColor(orange)
     pdf.setLineWidth(2)
     pdf.circle(photo_x + photo_size / 2, photo_y + photo_size / 2, photo_size / 2, stroke=1, fill=0)
 
-    signature_x = 160
-    pdf.drawImage(ImageReader(str(signature_path)), signature_x, 106, 142, 48, preserveAspectRatio=True, anchor="c", mask="auto")
+    # The original signature runs vertically within a transparent canvas.
+    from PIL import Image
+    signature_x = 171
+    with Image.open(signature_path) as image:
+        bounds = image.convert("RGBA").getchannel("A").getbbox()
+        if bounds:
+            x0, y0, x1, y1 = bounds
+            scale = min(126 / (y1 - y0), 43 / (x1 - x0))
+            pdf.saveState()
+            pdf.translate(signature_x + 71, 131)
+            pdf.rotate(90)
+            pdf.scale(scale, scale)
+            pdf.drawImage(ImageReader(image), -(x0 + x1) / 2, (y0 + y1) / 2 - image.height,
+                          image.width, image.height, mask="auto")
+            pdf.restoreState()
     pdf.setStrokeColor(navy)
     pdf.setLineWidth(0.8)
     pdf.line(signature_x, 102, signature_x + 142, 102)

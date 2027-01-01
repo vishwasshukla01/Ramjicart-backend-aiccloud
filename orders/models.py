@@ -824,7 +824,7 @@ class Advertiser(models.Model):
     name = models.CharField(max_length=80)
     phone = models.CharField(max_length=10)
     logo = models.FileField(upload_to="advertiser-logos/", blank=True)
-    website = models.URLField(max_length=300)
+    website = models.URLField(max_length=300, blank=True)
     locality = models.CharField(max_length=100)
     latitude = models.DecimalField(max_digits=9, decimal_places=6)
     longitude = models.DecimalField(max_digits=9, decimal_places=6)
@@ -836,6 +836,8 @@ class Advertiser(models.Model):
 
 
 class AdCampaign(models.Model):
+    media_kind = models.CharField(max_length=12, default="legacy", editable=False)
+    media_files = models.JSONField(default=list, blank=True, editable=False)
     hero = models.BooleanField(default=False, editable=False)
     premium = models.BooleanField(default=False, editable=False)
     shop = models.ForeignKey(Restaurant, null=True, blank=True, on_delete=models.PROTECT)

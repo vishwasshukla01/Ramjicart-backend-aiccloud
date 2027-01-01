@@ -19,7 +19,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 
-from . import views
+from . import views, ad_media
 from .models import AdCampaign, AdView, Advertiser, Order
 
 
@@ -111,7 +111,7 @@ def advertiser_panel(request):
         except (ValidationError, ValueError, KeyError, ArithmeticError, IntegrityError):
             return views._error("Check your business details, location and HTTPS website.")
     elif (request.method == "POST" and request.content_type == "multipart/form-data"
-          and request.POST.get("action") not in ("cover", "remove_cover")):
+          and request.POST.get("action") not in ("cover", "remove_cover", "create")):
         return views._error("A business already exists.", 409)
     if not business.active:
         return views._error("Promotions for this business have been disabled.", 403)
@@ -120,11 +120,12 @@ def advertiser_panel(request):
 
 def new_business(request):
     data = request.POST
-    url = data["website"].strip()
-    URLValidator(schemes=["https"])(url)
+    url = data.get("website", "").strip()
+    if url:
+        URLValidator(schemes=["https"])(url)
     parts = urlsplit(url)
     host = parts.hostname or ""
-    if (not url.startswith("https://") or "@" in parts.netloc or "\\" in url
+    if url and (not url.startswith("https://") or "@" in parts.netloc or "\\" in url
             or not re.fullmatch(r"[a-z0-9.-]+[.][a-z]{2,}", host)
             or host.endswith((".local", ".internal", ".localhost"))):
         raise ValueError
@@ -189,9 +190,10 @@ def campaigns(request, shop, independent):
     owner = {"advertiser": shop} if independent else {"shop": shop}
     rows = AdCampaign.objects.filter(**owner, house=False)
     rate = getattr(settings, "AD_RATE_PAISE", 5)
-    if request.method == "POST" and request.content_type != "multipart/form-data":
+    multipart = request.content_type == "multipart/form-data"
+    if request.method == "POST" and (not multipart or request.POST.get("action") == "create"):
         try:
-            data = views._json_body(request)
+            data = request.POST if multipart else views._json_body(request)
             action = data["action"]
             if action == "create":
                 title = data["headline"].strip() if independent else {"menu": "Explore our menu", "popular": "Discover our favourites",
@@ -205,12 +207,19 @@ def campaigns(request, shop, independent):
                 if placement not in ("standard", "order", "hero"):
                     raise ValueError
                 price = settings.AD_ORDER_RATE_PAISE if placement in ("order", "hero") else rate
-                if data.get("rate") != price:
+                if str(data.get("rate")) != str(price):
                     return views._error("Price changed. Refresh first.", 409)
                 limit = int(str(data.get("viewLimit", daily * 100 // price)))
                 if not 1 <= limit <= daily * 100 // price:
                     return views._error("Choose a viewer limit within your daily budget.")
-                rows.create(**owner, approved=True, headline=title, radius=radius, budget=budget*100, daily=limit*price, premium=placement != "standard", hero=placement == "hero",
+                kind = data.get("mediaKind", "legacy")
+                if independent and not shop.website and kind in ("legacy", "link"):
+                    return views._error("A website is required for linked ads.")
+                try:
+                    files = ad_media.prepare(kind, request.FILES.getlist("media"))
+                except ValueError:
+                    return views._error("Choose JPG, PNG or WebP up to 2 MB each, or H.264 MP4 up to 30 seconds and 10 MB.")
+                ad_media.create(rows, files, **owner, media_kind=kind, approved=True, headline=title, radius=radius, budget=budget*100, daily=limit*price, premium=placement != "standard", hero=placement == "hero",
                             rate=price, gateway="ads_" + secrets.token_hex(14))
             else:
                 ad = rows.get(pk=int(data["id"]))
@@ -227,10 +236,10 @@ def campaigns(request, shop, independent):
                     rows.filter(pk=ad.pk).update(paused=action == "pause")
         except (AdCampaign.DoesNotExist, ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return views._error("Invalid campaign or settings.")
-    return reply(coverUrl=request.build_absolute_uri(shop.ads_cover.url) if shop.ads_cover else "",
+    return reply(campaignMedia=True, coverUrl=request.build_absolute_uri(shop.ads_cover.url) if shop.ads_cover else "",
                  shop=shop.name, independent=independent, rate=rate, orderRate=settings.AD_ORDER_RATE_PAISE,
                  website=shop.website if independent else "", enabled=settings.CASHFREE_ENABLED and settings.ADS_CHECKOUT_ENABLED,
-                 campaigns=[dict(id=a.pk, premium=a.premium, hero=a.hero, headline=a.headline, radius=a.radius, paid=bool(a.payment),
+                 campaigns=[dict(id=a.pk, mediaKind=a.media_kind, premium=a.premium, hero=a.hero, headline=a.headline, radius=a.radius, paid=bool(a.payment),
                                  approved=a.approved, paused=a.paused, budget=a.budget, spent=a.spent,
                                  todayViews=a.today // a.rate if a.day == timezone.localdate() else 0,
                                  daily=a.daily, rate=a.rate, views=a.spent // a.rate)
@@ -324,7 +333,8 @@ def placement(request):
             business = ad.advertiser or ad.shop
             ticket = signing.dumps([ad.pk, viewer, lat, lon, day.isoformat(), time.time(), order_id, page],
                                    salt="placement-v2") if not ad.house else ""
-            selected.append(dict(shop=business.name, website=ad.advertiser.website if ad.advertiser_id else "",
+            selected.append(dict(shop=business.name, mediaKind=ad.media_kind, media=ad_media.urls(request, ad),
+                                 website=ad.advertiser.website if ad.advertiser_id and ad.media_kind in ("legacy", "link") else "",
                                  id=ad.shop_id, headline=ad.headline, ticket=ticket, house=ad.house,
                                  image=request.build_absolute_uri(business.logo.url) if business.logo else ""))
     if page == "single":

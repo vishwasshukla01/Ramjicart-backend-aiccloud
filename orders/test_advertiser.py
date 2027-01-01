@@ -24,6 +24,28 @@ class AdvertiserTests(TestCase):
         self.details = dict(action="create", headline="Tuition in Basti", budget=100, daily=10,
                             viewLimit=15, rate=5, radius=2, house=True, payment="fake")
 
+    def test_media_campaigns(self):
+        from tempfile import TemporaryDirectory
+        from io import BytesIO
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.core.files.storage import default_storage
+        image = BytesIO()
+        Image.new("RGB", (64, 80)).save(image, "PNG")
+        def post(kind, count):
+            files = [SimpleUploadedFile("sample.png", image.getvalue(), "image/png") for _ in range(count)]
+            return self.client.post(self.endpoint, dict(self.details, mediaKind=kind, media=files), format="multipart")
+        with TemporaryDirectory() as directory, self.settings(MEDIA_ROOT=directory):
+            self.assertEqual(self.client.post(self.endpoint, dict(self.info, website=""), format="multipart").status_code, 200)
+            for kind, count in [("photo",0),("video",1),("carousel",1),("carousel",6),("link",1)]:
+                self.assertEqual(post(kind,count).status_code,400)
+            for kind, count in [("photo",1),("carousel",3)]:
+                result = post(kind,count)
+                self.assertEqual(result.status_code,200,result.content)
+                paths = AdCampaign.objects.get(media_kind=kind).media_files
+                self.assertEqual(len(paths),count)
+                self.assertTrue(all(default_storage.exists(path) for path in paths))
+
     def create(self):
         self.assertTrue(self.client.get(self.endpoint).json()["register"])
         response = self.client.post(self.endpoint, self.info, format="multipart")
