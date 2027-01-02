@@ -100,3 +100,18 @@ def business_overview(context):
     return {"days": days, "first": first, "today": today, "cards": period_cards,
             "money": money, "tasks": tasks}
 
+
+
+@register.simple_tag(takes_context=True)
+def website_traffic(context):
+    from orders.models import SiteVisit
+    if not context["request"].user.is_superuser:
+        return {}
+    now = timezone.now()
+    today = timezone.localdate(now)
+    return SiteVisit.objects.filter(day__gte=today - timedelta(days=1)).aggregate(
+        active=Count("id", filter=Q(last_seen__gte=now - timedelta(minutes=5))),
+        visitors=Count("id", filter=Q(day=today)),
+        views=Sum("views", filter=Q(day=today), default=0),
+        yesterday=Count("id", filter=Q(day=today - timedelta(days=1))),
+    )

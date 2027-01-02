@@ -25,8 +25,20 @@
 {% endblock %}
 {% block content %}
 {% if request.user.is_superuser %}
+{% website_traffic as traffic %}
+<section class="rc-overview">
+<h2>Website visitors</h2>
+<div class="rc-grid">
+<div>Active · last 5 min<strong>{{ traffic.active }}</strong></div>
+<div>Visitors today<strong>{{ traffic.visitors }}</strong></div>
+<div>Page views today<strong>{{ traffic.views }}</strong></div>
+<div>Visitors yesterday<strong>{{ traffic.yesterday }}</strong></div>
+</div>
+<p>Estimated unique browsers on public and customer pages, including guests. Days start at midnight IST. Refresh for current counts.</p>
+</section>
 <div class="rc-period">
 <a href="{% url 'admin:orders_websitecontrol_change' 1 %}">Website control</a>
+<a href="{% url 'admin:orders_ramjicartbanner_changelist' %}">Manage Ramjicart Ads</a>
 <a href="{% url 'admin:orders_websiteevent_changelist' %}">Mode &amp; recovery history</a>
 </div>
 {% endif %}

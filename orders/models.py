@@ -912,3 +912,42 @@ class WebsiteEvent(models.Model):
 
     def __str__(self):
         return f"{self.feature} - {self.reason}"
+
+
+class RamjicartBanner(models.Model):
+    POSITIONS = (
+        ("home0", "Home · Rewards"),
+        ("rewards0", "Rewards · Browse shops"),
+        ("rewards1", "Rewards · Daily"),
+        ("rewards2", "Rewards · Invite friends"),
+        ("order0", "Order · Daily"),
+        ("order1", "Order · Rewards"),
+    )
+    position = models.CharField(max_length=16, choices=POSITIONS, unique=True)
+    enabled = models.BooleanField(default=True, help_text="OFF hides only the Ramjicart fallback. Paid campaigns still run.")
+    media_files = models.JSONField(default=list, editable=False)
+
+    class Meta:
+        verbose_name_plural = "Manage Ramjicart Ads"
+        ordering = ("position",)
+
+    def __str__(self):
+        return self.get_position_display()
+
+    @property
+    def kind(self):
+        if not self.media_files:
+            return "default"
+        if len(self.media_files) > 1:
+            return "carousel"
+        return "video" if self.media_files[0].endswith(".mp4") else "photo"
+
+
+class SiteVisit(models.Model):
+    day = models.DateField()
+    browser = models.UUIDField()
+    last_seen = models.DateTimeField(db_index=True)
+    views = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=("day", "browser"), name="one_browser_per_day")]

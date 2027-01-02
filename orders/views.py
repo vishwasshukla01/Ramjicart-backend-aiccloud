@@ -155,11 +155,21 @@ class CashfreeAPIError(RuntimeError):
 def public_client_config(_request):
     from .turnstile import public_settings
     from .whatsapp import policy
+    from . import ad_media
+    from .models import RamjicartBanner
+    banners = {}
+    if "ads" not in website_state(_request)["pausedFeatures"]:
+        for banner in RamjicartBanner.objects.all():
+            if not banner.enabled:
+                banners[banner.position] = False
+            elif banner.media_files:
+                banners[banner.position] = {"mediaKind": banner.kind, "media": ad_media.urls(_request, banner)}
     response = JsonResponse(
         {
             "googleMapsApiKey": settings.GOOGLE_MAPS_API_KEY,
             "googleMapsMapId": settings.GOOGLE_MAPS_MAP_ID,
             **website_state(_request),
+            "ramjiBanners": banners,
             "whatsappLogin": "whatsapp" not in website_state(_request)["pausedFeatures"] and bool(policy()),
             "turnstile": public_settings(),
             "firebaseEnabled": settings.FIREBASE_AUTH_ENABLED,

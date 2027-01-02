@@ -561,3 +561,77 @@ class WebsiteControlAdmin(OwnerControls):
 class WebsiteEventAdmin(OwnerControls):
     list_display = ("created", "feature", "reason")
     list_filter = ("feature",)
+
+
+from django.core.files.storage import default_storage
+from django.db import transaction
+from django.utils.html import format_html_join
+from . import ad_media
+from .models import RamjicartBanner
+
+
+class BannerForm(forms.ModelForm):
+    upload = forms.FileField(required=False, label="Replace photo or video",
+        help_text="JPG, PNG or WebP up to 2 MB each, or one H.264 MP4 up to 10 MB and 30 seconds. Leave blank to keep current media.")
+    photo2 = forms.FileField(required=False, label="Slider photo 2")
+    photo3 = forms.FileField(required=False, label="Slider photo 3")
+    photo4 = forms.FileField(required=False, label="Slider photo 4")
+    photo5 = forms.FileField(required=False, label="Slider photo 5")
+    clear_media = forms.BooleanField(required=False, label="Delete uploads and restore original banner")
+
+    class Meta:
+        model = RamjicartBanner
+        fields = ("enabled",)
+
+    def clean(self):
+        data = super().clean()
+        self.prepared = []
+        files = [data[k] for k in ("upload", "photo2", "photo3", "photo4", "photo5") if data.get(k)]
+        if not files:
+            return data
+        if data.get("clear_media") or not data.get("upload"):
+            raise forms.ValidationError("Use the first upload field and uncheck Delete when replacing media.")
+        video = files[0].name.lower().endswith(".mp4")
+        kind = "video" if video else "carousel" if len(files) > 1 else "photo"
+        try:
+            self.prepared = ad_media.prepare(kind, files)
+        except (ValueError, OSError) as exc:
+            raise forms.ValidationError("Choose 1–5 valid photos or a single H.264 MP4 within the size and duration limits.") from exc
+        return data
+
+
+@admin.register(RamjicartBanner)
+class BannerAdmin(OwnerControls):
+    form = BannerForm
+    list_display = ("position", "enabled", "kind")
+    readonly_fields = ("position", "preview")
+    fields = ("position", "enabled", "preview", "upload", "photo2", "photo3", "photo4", "photo5", "clear_media")
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+    @admin.display(description="Current media")
+    def preview(self, obj):
+        if not obj.media_files:
+            return "Original Ramjicart banner"
+        template = ('<video controls muted preload="metadata" width="280" src="{}"></video>'
+                    if obj.kind == "video" else '<img width="180" alt="Banner" src="{}">')
+        return format_html_join(" ", template, ((default_storage.url(key),) for key in obj.media_files))
+
+    def save_model(self, request, obj, form, change):
+        # Serialize edits and retire existing uploads only after a successful commit.
+        current = RamjicartBanner.objects.select_for_update().get(pk=obj.pk)
+        obj.media_files = current.media_files
+        if not form.prepared and not form.cleaned_data.get("clear_media"):
+            return super().save_model(request, obj, form, change)
+        obj.media_files = []
+        try:
+            for upload in form.prepared:
+                obj.media_files.append(default_storage.save("ramjicart-banners/" + upload.name, upload))
+            super().save_model(request, obj, form, change)
+        except Exception:
+            for key in obj.media_files:
+                default_storage.delete(key)
+            raise
+        for key in current.media_files:
+            transaction.on_commit(lambda name=key: default_storage.delete(name), robust=True)

@@ -4,9 +4,10 @@ from .api import AuthTokenRefreshView, legacy_api
 from .streaming import restaurant_order_events, refresh_events
 
 
-from . import rewards, daily, whatsapp, ads
+from . import rewards, daily, whatsapp, ads, traffic
 
 urlpatterns = [
+    path("traffic", traffic.visit),
     path("customer/orders/<uuid:order_id>/events", refresh_events, {"role":"customer"}),
     path("delivery/orders/events", refresh_events, {"role":"delivery"}),
     path("restaurant/orders/updates", refresh_events, {"role":"restaurant"}),
